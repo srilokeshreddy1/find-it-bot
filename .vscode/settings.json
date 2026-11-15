@@ -1,0 +1,11 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv-perception/bin/python",
+  "python.analysis.extraPaths": [
+    "/opt/ros/jazzy/lib/python3.12/site-packages",
+    "/opt/ros/jazzy/local/lib/python3.12/dist-packages"
+  ],
+  "python.terminal.activateEnvironment": true,
+  "[python]": { "editor.defaultFormatter": "charliermarsh.ruff", "editor.formatOnSave": true },
+  "files.exclude": { "**/__pycache__": true, "build": true, "install": true, "log": true },
+  "files.watcherExclude": { "**/.venv*/**": true, "**/build/**": true, "**/install/**": true }
+}

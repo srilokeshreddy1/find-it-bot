@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.venv*/
+*.egg-info/
+
+# ROS 2 / colcon
+build/
+install/
+log/
+
+# Data, models, results (too large for git)
+data/
+datasets/
+checkpoints/
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.glb
+*.usd
+outputs/
+wandb/
+runs/
+
+# Editors / OS
+.ipynb_checkpoints/
+.DS_Store

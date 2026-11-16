@@ -48,6 +48,9 @@ class FrontierExplorer(Node):
         self.goal_timeout_s = p("goal_timeout_s", 60.0).value          # wall-clock
         self.explored_radius_m = p("explored_radius_m", 0.75).value
         self.empty_cycles_to_finish = p("empty_cycles_to_finish", 5).value
+        # a failed goal blacklists this whole area: frontier goal points shift as
+        # the map grows, so a small radius makes the robot retry the same spot
+        self.blacklist_radius_m = p("blacklist_radius_m", 2.0).value
 
         map_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -111,7 +114,7 @@ class FrontierExplorer(Node):
             self._check_active_goal(frontiers)
             return
 
-        target = select_frontier(frontiers, robot, self.blacklist)
+        target = select_frontier(frontiers, robot, self.blacklist, blacklist_radius=self.blacklist_radius_m)
         if target is None:
             self.empty_cycles += 1
             if self.empty_cycles >= self.empty_cycles_to_finish:

@@ -17,7 +17,7 @@ Usage:
 import os
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
@@ -41,6 +41,9 @@ RTABMAP_ARGS = " ".join(
         "--Grid/MaxObstacleHeight 1.5",
         "--Grid/CellSize 0.05",
         "--Mem/NotLinkedNodesKept false",
+        "--RGBD/ProximityPathMaxNeighbors 1",  # recommended with ICP + scan cloud
+        "--Mem/DepthAsMask false",        # RGB 1920x1200 vs depth 1280x720: mask not usable
+        "--Mem/DepthCompressionFormat .png",  # keep 32-bit float depth in the database
     ]
 )
 
@@ -64,7 +67,9 @@ def generate_launch_description():
         parameters=[{"use_sim_time": use_sim_time}],
     )
 
-    rtabmap = IncludeLaunchDescription(
+    # Scoped group: arguments passed to rtabmap.launch.py (e.g. rviz:=false)
+    # must not leak back and overwrite our own launch arguments.
+    rtabmap = GroupAction(scoped=True, actions=[IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([FindPackageShare("rtabmap_launch"), "launch", "rtabmap.launch.py"])
         ),
@@ -93,7 +98,7 @@ def generate_launch_description():
             "rtabmap_viz": "false",
             "rviz": "false",
         }.items(),
-    )
+    )])
 
     rviz_node = Node(
         package="rviz2",

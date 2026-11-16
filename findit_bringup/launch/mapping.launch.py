@@ -103,7 +103,7 @@ def generate_launch_description():
     rviz_node = Node(
         package="rviz2",
         executable="rviz2",
-        arguments=["-d", PathJoinSubstitution([FindPackageShare("findit_bringup"), "rviz", "day1.rviz"])],
+        arguments=["-d", PathJoinSubstitution([FindPackageShare("findit_bringup"), "rviz", "mapping.rviz"])],
         parameters=[{"use_sim_time": use_sim_time}],
         condition=IfCondition(rviz),
     )

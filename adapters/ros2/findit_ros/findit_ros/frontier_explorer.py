@@ -38,7 +38,7 @@ class FrontierExplorer(Node):
         self.map_topic = p("map_topic", "/rtabmap/map").value
         self.global_frame = p("global_frame", "map").value
         self.robot_frame = p("robot_frame", "base_link").value
-        self.min_frontier_size = p("min_frontier_size", 10).value       # cells
+        self.min_frontier_size = p("min_frontier_size", 20).value       # cells (20 = 1 m at 5 cm)
         self.clearance_m = p("clearance_m", 0.3).value
         self.goal_timeout_s = p("goal_timeout_s", 60.0).value          # wall-clock
         self.explored_radius_m = p("explored_radius_m", 0.75).value

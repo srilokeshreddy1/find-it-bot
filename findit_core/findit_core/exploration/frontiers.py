@@ -59,6 +59,32 @@ def _shift_any(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
+def _neighbour_count(mask: np.ndarray) -> np.ndarray:
+    """Number of True cells in each cell's 8-neighbourhood."""
+    m = np.pad(mask.astype(np.uint8), 1)
+    h, w = mask.shape
+    return sum(m[1 + dr:1 + dr + h, 1 + dc:1 + dc + w]
+               for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr, dc) != (0, 0))
+
+
+def fill_speckles(grid: np.ndarray, free_max: int = 25, min_free_neighbours: int = 5,
+                  iterations: int = 2) -> np.ndarray:
+    """Mark unknown cells that are mostly surrounded by free cells as free.
+
+    A 3D LiDAR scans the floor in rings; cells between rings stay unknown even
+    though the area is clearly explored. Without this, every gap looks like a
+    frontier and exploration never ends.
+    """
+    g = grid.copy()
+    for _ in range(iterations):
+        free = (g >= 0) & (g <= free_max)
+        fill = (g == UNKNOWN) & (_neighbour_count(free) >= min_free_neighbours)
+        if not fill.any():
+            break
+        g[fill] = 0
+    return g
+
+
 def frontier_mask(grid: np.ndarray, free_max: int = 25, occupied_min: int = 65,
                   clearance_cells: int = 0) -> np.ndarray:
     """Boolean mask of frontier cells.
@@ -100,9 +126,11 @@ def _clusters(mask: np.ndarray) -> list[np.ndarray]:
     return out
 
 
-def find_frontiers(grid: np.ndarray, info: GridInfo, min_size: int = 10,
-                   clearance_m: float = 0.3) -> list[Frontier]:
+def find_frontiers(grid: np.ndarray, info: GridInfo, min_size: int = 20,
+                   clearance_m: float = 0.3, despeckle: bool = True) -> list[Frontier]:
     """All frontier clusters with at least min_size cells."""
+    if despeckle:
+        grid = fill_speckles(grid)
     clearance = int(round(clearance_m / info.resolution))
     mask = frontier_mask(grid, clearance_cells=clearance)
     frontiers = []

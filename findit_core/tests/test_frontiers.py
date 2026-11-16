@@ -1,6 +1,6 @@
 import numpy as np
 
-from findit_core.exploration import GridInfo, find_frontiers, select_frontier
+from findit_core.exploration import GridInfo, fill_speckles, find_frontiers, select_frontier
 
 INFO = GridInfo(resolution=0.05, origin_x=0.0, origin_y=0.0)
 
@@ -45,3 +45,23 @@ def test_selection_prefers_big_and_close_and_respects_blacklist():
     assert best.size == max(f.size for f in fr)
     other = select_frontier(fr, robot_xy=(2.0, 2.5), blacklist=[best.goal])
     assert other is not None and other is not best
+
+
+def test_lidar_ring_gaps_are_not_frontiers():
+    # explored free area with a regular pattern of single unknown cells
+    # (like the gaps between 3D LiDAR rings), surrounded by walls
+    g = np.zeros((80, 80), dtype=np.int8)
+    g[::4, :] = -1                       # every 4th row unknown (ring gaps)
+    g[0, :] = g[-1, :] = 100
+    g[:, 0] = g[:, -1] = 100
+    assert find_frontiers(g, INFO, min_size=5, clearance_m=0.0, despeckle=False) != []  # raw: fake frontiers
+    assert find_frontiers(g, INFO, min_size=5, clearance_m=0.0, despeckle=True) == []   # filtered: none
+    filled = fill_speckles(g)
+    assert np.count_nonzero(filled[1:-1, 1:-1] == -1) == 0                     # gaps filled
+
+
+def test_real_unknown_region_survives_despeckle():
+    g = np.zeros((100, 100), dtype=np.int8)
+    g[:, 60:] = -1                       # large genuinely unexplored region
+    fr = find_frontiers(g, INFO, min_size=5, clearance_m=0.0)
+    assert len(fr) == 1 and fr[0].size >= 90

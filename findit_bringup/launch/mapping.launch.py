@@ -36,6 +36,7 @@ RTABMAP_ARGS = " ".join(
         "--Icp/PointToPlane true",
         "--Icp/MaxCorrespondenceDistance 0.5",
         "--Grid/Sensor 0",                # build the 2D grid from the LiDAR cloud
+        "--Grid/RayTracing true",         # mark cells between sensor and hits as free (fills ring gaps)
         "--Grid/RangeMax 15.0",
         "--Grid/MaxGroundHeight 0.05",
         "--Grid/MaxObstacleHeight 1.5",

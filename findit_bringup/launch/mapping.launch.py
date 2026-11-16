@@ -37,7 +37,8 @@ RTABMAP_ARGS = " ".join(
         "--Icp/MaxCorrespondenceDistance 0.5",
         "--Grid/Sensor 0",                # build the 2D grid from the LiDAR cloud
         "--Grid/RayTracing true",         # mark cells between sensor and hits as free (fills ring gaps)
-        "--Grid/RangeMax 15.0",
+        "--Grid/RangeMax 10.0",
+        "--Mem/LaserScanVoxelSize 0.1",   # downsample the LiDAR cloud (ray tracing cost)
         "--Grid/MaxGroundHeight 0.03",   # pallet-truck forks (~5 cm) must count as obstacles
         "--Grid/MaxObstacleHeight 1.5",
         "--Grid/CellSize 0.05",
@@ -66,6 +67,27 @@ def generate_launch_description():
             "--child-frame-id", "front_stereo_camera_left_optical",
         ],
         parameters=[{"use_sim_time": use_sim_time}],
+    )
+
+    # Depth image -> point cloud for Nav2. The roof-mounted 3D LiDAR cannot see
+    # low obstacles closer than ~1.5 m (e.g. forklift forks); the front depth
+    # camera (0.35 m high, looking ahead) can.
+    depth_cloud = Node(
+        package="rtabmap_util",
+        executable="point_cloud_xyz",
+        name="front_depth_cloud",
+        parameters=[{
+            "use_sim_time": use_sim_time,
+            "decimation": 4,          # 1920x1200 -> 480x300 points
+            "voxel_size": 0.05,
+            "max_depth": 4.0,
+            "approx_sync": False,     # depth and camera_info come from the same camera
+        }],
+        remappings=[
+            ("depth/image", "/front_stereo_camera/left/depth"),
+            ("depth/camera_info", "/front_stereo_camera/left/camera_info"),
+            ("cloud", "/front_depth/points"),
+        ],
     )
 
     # Scoped group: arguments passed to rtabmap.launch.py (e.g. rviz:=false)
@@ -116,6 +138,7 @@ def generate_launch_description():
                                   description="true = localize in the saved map instead of building a new one"),
             DeclareLaunchArgument("rviz", default_value="true"),
             optical_frame_fix,
+            depth_cloud,
             rtabmap,
             rviz_node,
         ]

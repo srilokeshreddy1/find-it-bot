@@ -94,7 +94,7 @@ local_costmap:
         lidar:
           topic: /front_3d_lidar/lidar_points
           data_type: "PointCloud2"
-          min_obstacle_height: 0.1     # ignore floor returns
+          min_obstacle_height: 0.04    # just above the floor: pallet-truck forks are ~5-10 cm
           max_obstacle_height: 1.5
           marking: true
           clearing: true
@@ -131,7 +131,7 @@ global_costmap:
         lidar:
           topic: /front_3d_lidar/lidar_points
           data_type: "PointCloud2"
-          min_obstacle_height: 0.1
+          min_obstacle_height: 0.04
           max_obstacle_height: 1.5
           marking: true
           clearing: true

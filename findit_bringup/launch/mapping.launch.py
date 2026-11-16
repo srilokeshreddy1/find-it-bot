@@ -38,7 +38,7 @@ RTABMAP_ARGS = " ".join(
         "--Grid/Sensor 0",                # build the 2D grid from the LiDAR cloud
         "--Grid/RayTracing true",         # mark cells between sensor and hits as free (fills ring gaps)
         "--Grid/RangeMax 15.0",
-        "--Grid/MaxGroundHeight 0.05",
+        "--Grid/MaxGroundHeight 0.03",   # pallet-truck forks (~5 cm) must count as obstacles
         "--Grid/MaxObstacleHeight 1.5",
         "--Grid/CellSize 0.05",
         "--Mem/NotLinkedNodesKept false",

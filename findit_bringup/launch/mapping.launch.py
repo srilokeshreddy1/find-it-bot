@@ -1,0 +1,116 @@
+"""RTAB-Map 3D SLAM for Nova Carter in Isaac Sim.
+
+Inputs (from sim/scenes/carter_warehouse_depth.usd):
+  RGB    /front_stereo_camera/left/image_raw      frame front_stereo_camera_left_optical
+  Depth  /front_stereo_camera/left/depth          frame front_stereo_camera_left_optical
+  Info   /front_stereo_camera/left/camera_info
+  LiDAR  /front_3d_lidar/lidar_points             frame front_3d_lidar
+  Odom   /chassis/odom                            odom -> base_link
+
+Outputs: map -> odom TF, 2D occupancy grid and 3D cloud map.
+
+Usage:
+  ros2 launch findit_bringup mapping.launch.py
+  ros2 launch findit_bringup mapping.launch.py localization:=true   # reuse saved map
+"""
+
+import os
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
+from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
+
+# RTAB-Map parameters. LiDAR ICP for registration (robust in a feature-poor
+# warehouse), 2D grid from the 3D LiDAR, robot constrained to the floor plane.
+RTABMAP_ARGS = " ".join(
+    [
+        "--Reg/Strategy 1",               # 1 = ICP (LiDAR), 0 = visual, 2 = both
+        "--Reg/Force3DoF true",           # ground robot: x, y, yaw only
+        "--RGBD/NeighborLinkRefining true",
+        "--RGBD/ProximityBySpace true",
+        "--Icp/VoxelSize 0.1",
+        "--Icp/PointToPlane true",
+        "--Icp/MaxCorrespondenceDistance 0.5",
+        "--Grid/Sensor 0",                # build the 2D grid from the LiDAR cloud
+        "--Grid/RangeMax 15.0",
+        "--Grid/MaxGroundHeight 0.05",
+        "--Grid/MaxObstacleHeight 1.5",
+        "--Grid/CellSize 0.05",
+        "--Mem/NotLinkedNodesKept false",
+    ]
+)
+
+
+def generate_launch_description():
+    use_sim_time = LaunchConfiguration("use_sim_time")
+    localization = LaunchConfiguration("localization")
+    rviz = LaunchConfiguration("rviz")
+
+    # Isaac Sim stamps camera images with front_stereo_camera_left_optical, but
+    # only publishes front_stereo_camera_left_rgb in TF. Both are the same
+    # optical frame (z forward), so link them with an identity transform.
+    optical_frame_fix = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="front_left_optical_alias",
+        arguments=[
+            "--frame-id", "front_stereo_camera_left_rgb",
+            "--child-frame-id", "front_stereo_camera_left_optical",
+        ],
+        parameters=[{"use_sim_time": use_sim_time}],
+    )
+
+    rtabmap = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            PathJoinSubstitution([FindPackageShare("rtabmap_launch"), "launch", "rtabmap.launch.py"])
+        ),
+        launch_arguments={
+            "use_sim_time": use_sim_time,
+            "localization": localization,
+            "rtabmap_args": PythonExpression(
+                ["'", RTABMAP_ARGS, "' + ('' if '", localization, "' == 'true' else ' --delete_db_on_start')"]
+            ),
+            "database_path": os.path.expanduser("~/.ros/findit_rtabmap.db"),
+            # Robot and odometry: use the simulator's wheel odometry
+            "frame_id": "base_link",
+            "odom_topic": "/chassis/odom",
+            "visual_odometry": "false",
+            "icp_odometry": "false",
+            # RGB-D camera
+            "rgb_topic": "/front_stereo_camera/left/image_raw",
+            "depth_topic": "/front_stereo_camera/left/depth",
+            "camera_info_topic": "/front_stereo_camera/left/camera_info",
+            "approx_sync": "true",
+            "approx_sync_max_interval": "0.1",
+            # 3D LiDAR
+            "subscribe_scan_cloud": "true",
+            "scan_cloud_topic": "/front_3d_lidar/lidar_points",
+            # We use our own RViz config instead of rtabmap_viz
+            "rtabmap_viz": "false",
+            "rviz": "false",
+        }.items(),
+    )
+
+    rviz_node = Node(
+        package="rviz2",
+        executable="rviz2",
+        arguments=["-d", PathJoinSubstitution([FindPackageShare("findit_bringup"), "rviz", "day1.rviz"])],
+        parameters=[{"use_sim_time": use_sim_time}],
+        condition=IfCondition(rviz),
+    )
+
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument("use_sim_time", default_value="true"),
+            DeclareLaunchArgument("localization", default_value="false",
+                                  description="true = localize in the saved map instead of building a new one"),
+            DeclareLaunchArgument("rviz", default_value="true"),
+            optical_frame_fix,
+            rtabmap,
+            rviz_node,
+        ]
+    )

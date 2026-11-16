@@ -19,7 +19,8 @@ checkpoints/
 *.ckpt
 *.glb
 *.usd
-!sim/scenes/*.usd   # our own small scene files (reference online assets) are tracked
+# ...except our own small scene files, which reference online assets
+!sim/scenes/*.usd
 outputs/
 wandb/
 runs/

@@ -30,6 +30,11 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from findit_core.exploration import GridInfo, find_frontiers, select_frontier
 
+# Marker for "goal sent, waiting for Nav2 to accept". Compared with `is` only:
+# rclpy's ClientGoalHandle overrides __eq__ and crashes when compared with
+# anything that is not a goal handle, so never use ==, != or `in` on it.
+PENDING = object()
+
 
 class FrontierExplorer(Node):
     def __init__(self):
@@ -153,7 +158,7 @@ class FrontierExplorer(Node):
         self.get_logger().info(
             f"Goal #{self.goals_sent}: ({xy[0]:.2f}, {xy[1]:.2f}), {dist:.1f} m away, "
             f"frontier size {size}, {n_frontiers} frontiers left")
-        self.goal_handle = "pending"
+        self.goal_handle = PENDING
         self.goal_seq += 1
         seq = self.goal_seq
         fut = self.nav.send_goal_async(NavigateToPose.Goal(pose=pose))
@@ -189,7 +194,7 @@ class FrontierExplorer(Node):
 
     def _cancel(self):
         self.cancelled_by_us = True
-        if self.goal_handle not in (None, "pending"):
+        if self.goal_handle is not None and self.goal_handle is not PENDING:
             self.goal_handle.cancel_goal_async()
         self.goal_handle = None
 

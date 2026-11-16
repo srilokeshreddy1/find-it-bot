@@ -39,7 +39,7 @@ RTABMAP_ARGS = " ".join(
         "--Grid/RayTracing true",         # mark cells between sensor and hits as free (fills ring gaps)
         "--Grid/RangeMax 10.0",
         "--Mem/LaserScanVoxelSize 0.1",   # downsample the LiDAR cloud (ray tracing cost)
-        "--Grid/MaxGroundHeight 0.03",   # pallet-truck forks (~5 cm) must count as obstacles
+        "--Grid/MaxGroundHeight 0.05",
         "--Grid/MaxObstacleHeight 1.5",
         "--Grid/CellSize 0.05",
         "--Mem/NotLinkedNodesKept false",
@@ -78,9 +78,9 @@ def generate_launch_description():
         name="front_depth_cloud",
         parameters=[{
             "use_sim_time": use_sim_time,
-            "decimation": 4,          # 1920x1200 -> 480x300 points
+            "decimation": 8,          # 1920x1200 -> 240x150 points
             "voxel_size": 0.05,
-            "max_depth": 4.0,
+            "max_depth": 2.5,
             "approx_sync": False,     # depth and camera_info come from the same camera
         }],
         remappings=[

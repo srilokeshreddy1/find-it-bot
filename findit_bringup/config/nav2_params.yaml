@@ -94,7 +94,7 @@ local_costmap:
         lidar:
           topic: /front_3d_lidar/lidar_points
           data_type: "PointCloud2"
-          min_obstacle_height: 0.04    # just above the floor: pallet-truck forks are ~5-10 cm
+          min_obstacle_height: 0.1     # LiDAR: ignore floor returns (low obstacles come from depth)
           max_obstacle_height: 1.5
           marking: true
           clearing: true
@@ -105,13 +105,13 @@ local_costmap:
         depth:                         # front depth camera: sees low obstacles close to the robot
           topic: /front_depth/points
           data_type: "PointCloud2"
-          min_obstacle_height: 0.04
+          min_obstacle_height: 0.06    # low obstacles (forklift forks) in the LiDAR blind zone
           max_obstacle_height: 1.5
           marking: true
           clearing: true
-          obstacle_max_range: 3.0
+          obstacle_max_range: 2.0      # depth is accurate close up; floor noise grows with range
           obstacle_min_range: 0.0
-          raytrace_max_range: 3.5
+          raytrace_max_range: 2.5
           raytrace_min_range: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
@@ -142,7 +142,7 @@ global_costmap:
         lidar:
           topic: /front_3d_lidar/lidar_points
           data_type: "PointCloud2"
-          min_obstacle_height: 0.04
+          min_obstacle_height: 0.1
           max_obstacle_height: 1.5
           marking: true
           clearing: true
@@ -153,13 +153,13 @@ global_costmap:
         depth:                         # front depth camera: sees low obstacles close to the robot
           topic: /front_depth/points
           data_type: "PointCloud2"
-          min_obstacle_height: 0.04
+          min_obstacle_height: 0.06    # low obstacles (forklift forks) in the LiDAR blind zone
           max_obstacle_height: 1.5
           marking: true
           clearing: true
-          obstacle_max_range: 3.0
+          obstacle_max_range: 2.0      # depth is accurate close up; floor noise grows with range
           obstacle_min_range: 0.0
-          raytrace_max_range: 3.5
+          raytrace_max_range: 2.5
           raytrace_min_range: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"

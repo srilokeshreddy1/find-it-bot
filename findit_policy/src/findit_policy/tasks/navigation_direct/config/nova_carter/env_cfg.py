@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import isaaclab.sim as sim_utils
-from isaaclab.assets import AssetBaseCfg
+from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.physics import PhysxAutoCfg
 from isaaclab.scene import InteractiveSceneCfg
@@ -46,10 +46,25 @@ class NavigationPhysicsCfg(PresetCfg):
 
 @configclass
 class NavigationSceneCfg(InteractiveSceneCfg):
-    """Ground and light only: the teacher's robot and obstacles live in nav_core tensors.
+    """The teacher's robot motion and obstacles live in nav_core tensors.
 
-    The Day 7 depth-camera student will add the robot body, a camera and obstacle geometry here.
+    The scene still needs one moving body: Newton's MuJoCo solver refuses a world
+    without joints ("The model must have at least one joint"). This cylinder has
+    Nova Carter's footprint; gravity and collisions are off, so it never affects
+    the task. The Day 7 depth-camera student mounts its camera on it.
     """
+
+    robot: RigidObjectCfg = RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Robot",
+        spawn=sim_utils.CylinderCfg(
+            radius=0.4,
+            height=0.4,
+            rigid_props=sim_utils.RigidBodyPropertiesCfg(disable_gravity=True),
+            mass_props=sim_utils.MassPropertiesCfg(mass=50.0),
+            collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=False),
+        ),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 0.2)),
+    )
 
     ground: AssetBaseCfg = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg())
     light: AssetBaseCfg = AssetBaseCfg(

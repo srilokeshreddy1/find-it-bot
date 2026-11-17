@@ -205,9 +205,15 @@ class FrontierExplorer(Node):
         self.finished = True
         mins = (time.monotonic() - self.start_time) / 60
         known = np.count_nonzero(self.grid >= 0) * self.info.resolution ** 2
-        self.get_logger().info(
-            f"Exploration complete: {self.goals_sent} goals in {mins:.1f} min (wall clock), "
-            f"{known:.0f} m^2 mapped")
+        remaining = find_frontiers(self.grid, self.info, self.min_frontier_size, self.clearance_m)
+        summary = (f"{self.goals_sent} goals ({len(self.blacklist)} failed) in {mins:.1f} min "
+                   f"(wall clock), {known:.0f} m^2 mapped")
+        if remaining:
+            self.get_logger().warn(
+                f"Exploration stopped: {len(remaining)} frontiers left but all unreachable "
+                f"(blacklisted). {summary}")
+        else:
+            self.get_logger().info(f"Exploration complete: {summary}")
         self.done_pub.publish(Bool(data=True))
 
     # ------------------------------------------------------------------- RViz

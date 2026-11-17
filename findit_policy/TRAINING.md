@@ -9,9 +9,11 @@ cd ~/find-it-bot/findit_policy
 uv pip install -e . --no-deps                  # once: register the task in env_isaaclab
 python -m pytest tests -q                      # nav_core unit tests + task registration
 isaaclab list_envs                             # should list FinditPolicy-Navigation-Nova-Carter-Direct
-isaaclab random_agent --task FinditPolicy-Navigation-Nova-Carter-Direct --num_envs 16 --headless
-isaaclab train --rl_library rsl_rl --task FinditPolicy-Navigation-Nova-Carter-Direct --headless
+isaaclab random_agent --task FinditPolicy-Navigation-Nova-Carter-Direct --num_envs 16
+isaaclab train --rl_library rsl_rl --task FinditPolicy-Navigation-Nova-Carter-Direct
 ```
+
+No `--viz` flag = headless (fastest). Add `--viz kit` to watch.
 
 Logs and checkpoints are written under `logs/rsl_rl/nova_carter_nav_teacher/<date-time>/`. Watch with
 `tensorboard --logdir logs/rsl_rl`: the key curves are `Episode/success_rate` (should rise towards 0.9+),

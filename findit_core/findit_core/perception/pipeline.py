@@ -24,18 +24,20 @@ class PerceptionPipeline:
         segmenter_id: str = "facebook/sam2.1-hiera-small",
         clip_model: str = "ViT-B-32",
         clip_pretrained: str = "laion2b_s34b_b79k",
-        box_threshold: float = 0.35,
+        box_threshold: float = 0.30,
         text_threshold: float = 0.25,
         max_box_area_ratio: float = 0.6,   # drop "whole image" boxes (floor, wall, room)
         nms_iou: float = 0.5,
         max_detections: int = 25,
         use_sam: bool = True,
         use_clip: bool = True,
+        half: bool = True,                 # fp16 autocast on CUDA (detector + SAM)
         device: str | None = None,
     ):
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.half = half and self.device.startswith("cuda")
         self.box_threshold, self.text_threshold = box_threshold, text_threshold
         self.max_box_area_ratio, self.nms_iou, self.max_detections = max_box_area_ratio, nms_iou, max_detections
         self.timings: dict[str, float] = {}
@@ -62,11 +64,14 @@ class PerceptionPipeline:
     def __call__(self, rgb: np.ndarray, prompts: list[str]) -> list[Detection]:
         """rgb: (H, W, 3) uint8. prompts: object names, e.g. ["chair", "fridge"]."""
         image = Image.fromarray(rgb)
+        amp = torch.autocast("cuda", dtype=torch.float16, enabled=self.half)
         t0 = time.perf_counter()
-        dets = self._detect(image, prompts)
+        with amp:
+            dets = self._detect(image, prompts)
         t1 = time.perf_counter()
         if dets and self.use_sam:
-            self._segment(image, dets)
+            with amp:
+                self._segment(image, dets)
         t2 = time.perf_counter()
         if dets and self.use_clip:
             self._embed(image, dets)
@@ -98,7 +103,7 @@ class PerceptionPipeline:
             res = self.det_processor.post_process_grounded_object_detection(
                 outputs, inputs.input_ids, box_threshold=self.box_threshold,
                 text_threshold=self.text_threshold, target_sizes=[(h, w)])[0]
-        labels = res.get("text_labels", res.get("labels"))
+        labels = res["text_labels"] if "text_labels" in res else res["labels"]
         boxes, scores = res["boxes"].float(), res["scores"].float()
         if len(boxes) == 0:
             return []

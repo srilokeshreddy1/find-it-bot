@@ -72,7 +72,9 @@ class PerceptionNode(Node):
         self.latest = None
         self.create_subscription(Image, rgb_topic, lambda m: setattr(self, "latest", m), 2)
         self.depth_buf = deque(maxlen=10)                       # recent depth images, matched by stamp
-        self.create_subscription(Image, depth_topic, self.depth_buf.append, 5)
+        # (lambda, not depth_buf.append: rclpy inspects the callback signature and
+        # cannot do that for builtin methods)
+        self.create_subscription(Image, depth_topic, lambda m: self.depth_buf.append(m), 5)
 
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.busy = threading.Event()

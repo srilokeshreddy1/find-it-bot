@@ -18,6 +18,8 @@ setup(
     entry_points={
         "console_scripts": [
             "frontier_explorer = findit_ros.frontier_explorer:main",
+            # perception_node and save_frames need torch/Pillow: run them with
+            # `python -m findit_ros.<name>` inside .venv-perception instead of ros2 run
         ],
     },
 )

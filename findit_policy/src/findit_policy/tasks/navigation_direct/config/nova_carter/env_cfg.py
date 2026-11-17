@@ -2,14 +2,12 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
-
+"""Configuration for the Nova Carter point-goal navigation teacher."""
 
 from __future__ import annotations
 
-import math
-
 import isaaclab.sim as sim_utils
-from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.assets import AssetBaseCfg
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.physics import PhysxAutoCfg
 from isaaclab.scene import InteractiveSceneCfg
@@ -22,24 +20,18 @@ from isaaclab_physx.physics import PhysxCfg
 
 from isaaclab_tasks.utils import PresetCfg
 
-from isaaclab_assets.robots.cartpole import CARTPOLE_CFG
+from ... import nav_core as nc
 
 
 @configclass
 class NavigationPhysicsCfg(PresetCfg):
-    """Physics presets for the cart-pole environment."""
+    """Physics presets (kept from the template; the teacher's robot model is kinematic)."""
 
     isaacsim_physx: PhysxCfg = PhysxCfg()
     ovphysx: OvPhysxCfg = OvPhysxCfg()
     physx: PhysxAutoCfg = PhysxAutoCfg(isaacsim_physx=isaacsim_physx, ovphysx=ovphysx)
     newton_mjwarp: NewtonCfg = NewtonCfg(
-        solver_cfg=MJWarpSolverCfg(
-            njmax=5,
-            nconmax=3,
-            cone="pyramidal",
-            impratio=1,
-            integrator="implicitfast",
-        ),
+        solver_cfg=MJWarpSolverCfg(njmax=5, nconmax=3, cone="pyramidal", impratio=1, integrator="implicitfast"),
         num_substeps=1,
         debug_mode=False,
         use_cuda_graph=True,
@@ -54,9 +46,11 @@ class NavigationPhysicsCfg(PresetCfg):
 
 @configclass
 class NavigationSceneCfg(InteractiveSceneCfg):
-    """Scene configuration for the cart-pole environment."""
+    """Ground and light only: the teacher's robot and obstacles live in nav_core tensors.
 
-    robot: ArticulationCfg = CARTPOLE_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    The Day 7 depth-camera student will add the robot body, a camera and obstacle geometry here.
+    """
+
     ground: AssetBaseCfg = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg())
     light: AssetBaseCfg = AssetBaseCfg(
         prim_path="/World/Light", spawn=sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
@@ -65,43 +59,37 @@ class NavigationSceneCfg(InteractiveSceneCfg):
 
 @configclass
 class NavigationEnvCfg(DirectRLEnvCfg):
-    """Configuration for the cart-pole environment."""
+    """Nova Carter point-goal navigation among random obstacles (teacher, privileged observations)."""
 
-    # env
-    decimation = 2
-    episode_length_s = 5.0
-    # - spaces definition
-    action_space = 1
-    observation_space = 4
+    # env: 20 Hz policy (sim dt 1/60, decimation 3), 30 s episodes
+    decimation = 3
+    episode_length_s = 30.0
+    num_rays = 32
+    action_space = 2                                   # [v, w] in [-1, 1], mapped to /cmd_vel limits
+    observation_space = nc.OBS_DIM_BASE + num_rays     # 9 + 32 = 41
     state_space = 0
 
-    # simulation
-    sim: SimulationCfg = SimulationCfg(dt=1 / 120, render_interval=decimation, physics=NavigationPhysicsCfg())
+    sim: SimulationCfg = SimulationCfg(dt=1 / 60, render_interval=decimation, physics=NavigationPhysicsCfg())
+    scene: NavigationSceneCfg = NavigationSceneCfg(num_envs=4096, env_spacing=15.0, replicate_physics=True)
 
-    # scene
-    scene: NavigationSceneCfg = NavigationSceneCfg(
-        num_envs=4096, env_spacing=4.0, replicate_physics=True
-    )
+    # task
+    arena_half = 6.0               # m
+    robot_radius = 0.4             # m (Nova Carter footprint, same as Nav2)
+    num_obstacles = 8
+    goal_dist = (2.0, 8.0)         # m
+    goal_tolerance = 0.35          # m
+    ray_max = 5.0                  # m
+    lag_range = (0.0, 0.4)         # domain randomization of the response to commands
 
-    # custom parameters/scales
-    # - controllable joints
-    cart_dof_name = "slider_to_cart"
-    pole_dof_name = "cart_to_pole"
-    # - action scale
-    action_scale = 100.0  # [N]
-    # - reward scales
-    rew_scale_alive = 1.0
-    rew_scale_terminated = -2.0
-    rew_scale_pole_pos = -1.0
-    rew_scale_cart_vel = -0.01
-    rew_scale_pole_vel = -0.005
-    # - reset states/conditions
-    initial_cart_position_range = (-1.0, 1.0)  # [m]
-    initial_cart_velocity_range = (-0.5, 0.5)  # [m/s]
-    initial_pole_angle_range = (-0.25 * math.pi, 0.25 * math.pi)  # [rad]
-    initial_pole_velocity_range = (-0.25 * math.pi, 0.25 * math.pi)  # [rad/s]
-    max_cart_pos = 3.0  # reset if cart exceeds this position [m]
+    # reward
+    rew_progress = 2.0             # per metre closer to the goal
+    rew_success = 10.0
+    rew_collision = -10.0
+    near_distance = 0.5            # penalize clearance below this (m)
+    rew_near = -1.0                # per metre inside near_distance, per step
+    rew_action_rate = -0.02
+    rew_reverse = -0.05
+    rew_time = -0.01               # per step
 
     def __post_init__(self) -> None:
-        """Configure the default visualizer camera."""
         self.sim.default_visualizer_cfg = VisualizerCfg(eye=(8.0, 0.0, 5.0))

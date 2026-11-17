@@ -1,8 +1,9 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-#
-# SPDX-License-Identifier: BSD-3-Clause
+"""Point-goal navigation with obstacle avoidance: the PPO *teacher* for Find-It Bot.
 
+The robot is a kinematic model of Nova Carter (see ``nav_core``): commands are
+(v, w) like /cmd_vel, observations are privileged (exact goal position and a
+32-ray range scan). The depth-only *student* is distilled from this on Day 7.
+"""
 
 from __future__ import annotations
 
@@ -12,139 +13,128 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.envs import DirectRLEnv
-from isaaclab.utils.math import sample_uniform, wrap_to_pi
+
+from ... import nav_core as nc
 
 if TYPE_CHECKING:
     from .env_cfg import NavigationEnvCfg
 
 
 class NavigationEnv(DirectRLEnv):
-    """Cart-pole balancing environment."""
+    """Nova Carter point-goal navigation among random obstacles."""
 
     cfg: NavigationEnvCfg
 
     def __init__(self, cfg: NavigationEnvCfg, render_mode: str | None = None, **kwargs):
+        self.p = nc.NavParams(
+            arena_half=cfg.arena_half,
+            robot_radius=cfg.robot_radius,
+            num_obstacles=cfg.num_obstacles,
+            goal_dist=cfg.goal_dist,
+            goal_tolerance=cfg.goal_tolerance,
+            num_rays=cfg.num_rays,
+            ray_max=cfg.ray_max,
+            dt=cfg.sim.dt * cfg.decimation,
+        )
         super().__init__(cfg, render_mode, **kwargs)
-        self.robot = self.scene["robot"]
+        n, k, dev = self.num_envs, self.p.num_obstacles, self.device
 
-        self._cart_dof_idx, _ = self.robot.find_joints(self.cfg.cart_dof_name)
-        self._pole_dof_idx, _ = self.robot.find_joints(self.cfg.pole_dof_name)
+        self.pos = torch.zeros(n, 2, device=dev)
+        self.yaw = torch.zeros(n, device=dev)
+        self.v = torch.zeros(n, device=dev)
+        self.w = torch.zeros(n, device=dev)
+        self.goal = torch.zeros(n, 2, device=dev)
+        self.obs_xy = torch.full((n, k, 2), nc.FAR, device=dev)
+        self.obs_r = torch.zeros(n, k, device=dev)
+        self.lag = torch.zeros(n, device=dev)
 
-        self.joint_pos = self.robot.data.joint_pos.torch
-        self.joint_vel = self.robot.data.joint_vel.torch
+        self.actions = torch.zeros(n, 2, device=dev)
+        self.prev_actions = torch.zeros(n, 2, device=dev)
+        self.prev_dist = torch.zeros(n, device=dev)
+        self.dist = torch.zeros(n, device=dev)
+        self.rays = torch.full((n, self.p.num_rays), self.p.ray_max, device=dev)
+        self.clear = torch.ones(n, device=dev)
+        self.success = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.collided = torch.zeros(n, dtype=torch.bool, device=dev)
 
+    # ------------------------------------------------------------------ actions
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        self.actions = self.cfg.action_scale * actions.clone()
+        self.prev_actions = self.actions.clone()
+        self.actions = actions.clamp(-1.0, 1.0)
+        cmd_v, cmd_w = nc.action_to_command(self.actions, self.p)
+        self.pos, self.yaw, self.v, self.w = nc.step_unicycle(
+            self.pos, self.yaw, self.v, self.w, cmd_v, cmd_w, self.p, lag=self.lag)
 
     def _apply_action(self) -> None:
-        self.robot.set_joint_effort_target_index(target=self.actions, joint_ids=self._cart_dof_idx)
+        pass  # the robot model is kinematic (integrated once per policy step above)
 
-    def _get_observations(self) -> dict:
-        obs = torch.cat(
-            (
-                self.joint_pos[:, self._pole_dof_idx[0]].unsqueeze(dim=1),
-                self.joint_vel[:, self._pole_dof_idx[0]].unsqueeze(dim=1),
-                self.joint_pos[:, self._cart_dof_idx[0]].unsqueeze(dim=1),
-                self.joint_vel[:, self._cart_dof_idx[0]].unsqueeze(dim=1),
-            ),
-            dim=-1,
-        )
-        observations = {"policy": obs}
-        return observations
-
-    def _get_rewards(self) -> torch.Tensor:
-        total_reward = compute_rewards(
-            self.cfg.rew_scale_alive,
-            self.cfg.rew_scale_terminated,
-            self.cfg.rew_scale_pole_pos,
-            self.cfg.rew_scale_cart_vel,
-            self.cfg.rew_scale_pole_vel,
-            self.joint_pos[:, self._pole_dof_idx[0]],
-            self.joint_vel[:, self._pole_dof_idx[0]],
-            self.joint_pos[:, self._cart_dof_idx[0]],
-            self.joint_vel[:, self._cart_dof_idx[0]],
-            self.reset_terminated,
-            self.step_dt,
-        )
-        return total_reward
-
+    # ------------------------------------------------------------- termination
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        self.joint_pos = self.robot.data.joint_pos.torch
-        self.joint_vel = self.robot.data.joint_vel.torch
-
+        self.dist = (self.goal - self.pos).norm(dim=-1)
+        self.clear = nc.clearance(self.pos, self.obs_xy, self.obs_r, self.p)
+        self.rays = nc.raycast(self.pos, self.yaw, self.obs_xy, self.obs_r, self.p)
+        self.success = self.dist < self.p.goal_tolerance
+        self.collided = self.clear < 0.0
         time_out = self.episode_length_buf >= self.max_episode_length
-        out_of_bounds = torch.any(torch.abs(self.joint_pos[:, self._cart_dof_idx]) > self.cfg.max_cart_pos, dim=1)
-        return out_of_bounds, time_out
+        return self.success | self.collided, time_out
 
+    # ------------------------------------------------------------------ reward
+    def _get_rewards(self) -> torch.Tensor:
+        c = self.cfg
+        progress = (self.prev_dist - self.dist) * c.rew_progress
+        self.prev_dist = self.dist.clone()
+        near = (c.near_distance - self.clear).clamp(min=0.0, max=c.near_distance) * c.rew_near
+        action_rate = ((self.actions - self.prev_actions) ** 2).sum(-1) * c.rew_action_rate
+        reverse = (-self.v).clamp(min=0.0) * c.rew_reverse
+        return (
+            progress
+            + near
+            + action_rate
+            + reverse
+            + c.rew_time
+            + self.success.float() * c.rew_success
+            + self.collided.float() * c.rew_collision
+        )
+
+    # -------------------------------------------------------------- observation
+    def _get_observations(self) -> dict:
+        obs = nc.observe(self.pos, self.yaw, self.v, self.w, self.goal, self.actions, self.rays, self.p)
+        return {"policy": obs}
+
+    # ------------------------------------------------------------------- reset
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None:
-            env_ids = self.robot._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
+        env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+
         super()._reset_idx(env_ids)
 
-        joint_pos = self.robot.data.default_joint_pos.torch[env_ids].clone()
-        joint_pos[:, self._cart_dof_idx] += sample_uniform(
-            self.cfg.initial_cart_position_range[0],
-            self.cfg.initial_cart_position_range[1],
-            joint_pos[:, self._cart_dof_idx].shape,
-            joint_pos.device,
-        )
-        joint_vel = self.robot.data.default_joint_vel.torch[env_ids].clone()
-        joint_vel[:, self._cart_dof_idx] += sample_uniform(
-            self.cfg.initial_cart_velocity_range[0],
-            self.cfg.initial_cart_velocity_range[1],
-            joint_vel[:, self._cart_dof_idx].shape,
-            joint_vel.device,
-        )
-        joint_pos[:, self._pole_dof_idx] += sample_uniform(
-            self.cfg.initial_pole_angle_range[0],
-            self.cfg.initial_pole_angle_range[1],
-            joint_pos[:, self._pole_dof_idx].shape,
-            joint_pos.device,
-        )
-        joint_vel[:, self._pole_dof_idx] += sample_uniform(
-            self.cfg.initial_pole_velocity_range[0],
-            self.cfg.initial_pole_velocity_range[1],
-            joint_vel[:, self._pole_dof_idx].shape,
-            joint_vel.device,
-        )
+        # episode statistics of the envs that just finished (logged by rsl_rl);
+        # read before the per-env buffers are overwritten below
+        if len(env_ids) > 0:
+            self.extras["log"] = {
+                "Episode/success_rate": self.success[env_ids].float().mean().item(),
+                "Episode/collision_rate": self.collided[env_ids].float().mean().item(),
+                "Episode/final_goal_distance": self.dist[env_ids].mean().item(),
+            }
 
-        joint_pos_limits = self.robot.data.soft_joint_pos_limits.torch[env_ids]
-        joint_pos = joint_pos.clamp_(joint_pos_limits[..., 0], joint_pos_limits[..., 1])
-        joint_vel_limits = self.robot.data.soft_joint_vel_limits.torch[env_ids]
-        joint_vel = joint_vel.clamp_(-joint_vel_limits, joint_vel_limits)
+        ep = nc.sample_episodes(len(env_ids), self.p, device=self.device)
+        self.pos[env_ids] = ep["start"]
+        self.yaw[env_ids] = ep["yaw"]
+        self.goal[env_ids] = ep["goal"]
+        self.obs_xy[env_ids] = ep["obs_xy"]
+        self.obs_r[env_ids] = ep["obs_r"]
+        self.v[env_ids] = 0.0
+        self.w[env_ids] = 0.0
+        lo, hi = self.cfg.lag_range
+        self.lag[env_ids] = lo + (hi - lo) * torch.rand(len(env_ids), device=self.device)
+        self.actions[env_ids] = 0.0
+        self.prev_actions[env_ids] = 0.0
 
-        default_root_pose = self.robot.data.default_root_pose.torch[env_ids].clone()
-        default_root_pose[:, :3] += self.scene.env_origins[env_ids]
-        default_root_vel = self.robot.data.default_root_vel.torch[env_ids].clone()
-
-        self.joint_pos[env_ids] = joint_pos
-        self.joint_vel[env_ids] = joint_vel
-
-        self.robot.write_root_pose_to_sim_index(root_pose=default_root_pose, env_ids=env_ids)
-        self.robot.write_root_velocity_to_sim_index(root_velocity=default_root_vel, env_ids=env_ids)
-        self.robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
-        self.robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
-
-
-@torch.jit.script
-def compute_rewards(
-    rew_scale_alive: float,
-    rew_scale_terminated: float,
-    rew_scale_pole_pos: float,
-    rew_scale_cart_vel: float,
-    rew_scale_pole_vel: float,
-    pole_pos: torch.Tensor,
-    pole_vel: torch.Tensor,
-    cart_pos: torch.Tensor,
-    cart_vel: torch.Tensor,
-    reset_terminated: torch.Tensor,
-    step_dt: float,
-):
-    pole_pos = wrap_to_pi(pole_pos)
-    rew_alive = rew_scale_alive * (1.0 - reset_terminated.float())
-    rew_termination = rew_scale_terminated * reset_terminated.float()
-    rew_pole_pos = rew_scale_pole_pos * torch.sum(torch.square(pole_pos).unsqueeze(dim=1), dim=-1)
-    rew_cart_vel = rew_scale_cart_vel * torch.sum(torch.abs(cart_vel).unsqueeze(dim=1), dim=-1)
-    rew_pole_vel = rew_scale_pole_vel * torch.sum(torch.abs(pole_vel).unsqueeze(dim=1), dim=-1)
-    total_reward = (rew_alive + rew_termination + rew_pole_pos + rew_cart_vel + rew_pole_vel) * step_dt
-    return total_reward
+        self.dist[env_ids] = (self.goal[env_ids] - self.pos[env_ids]).norm(dim=-1)
+        self.prev_dist[env_ids] = self.dist[env_ids]
+        self.clear[env_ids] = nc.clearance(self.pos[env_ids], self.obs_xy[env_ids], self.obs_r[env_ids], self.p)
+        self.rays[env_ids] = nc.raycast(self.pos[env_ids], self.yaw[env_ids],
+                                        self.obs_xy[env_ids], self.obs_r[env_ids], self.p)
+        self.success[env_ids] = False
+        self.collided[env_ids] = False

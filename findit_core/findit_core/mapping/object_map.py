@@ -77,6 +77,7 @@ class ObjectMap:
         self.merge_overlap, self.merge_clip = merge_overlap, merge_clip
         self.min_views, self.refine_every = min_views, refine_every
         self.objects: dict[int, MapObject] = {}
+        self._dirty: set[int] = set()           # objects created / grown since the last refine()
         self._next_id = 0
         self.n_frames = 0
         self.stats = {"detections": 0, "too_few_points": 0, "too_big": 0, "new": 0, "merged": 0,
@@ -110,28 +111,52 @@ class ObjectMap:
                 self._absorb(obj, pts, det, frame)
                 self.stats["merged"] += 1
             touched.append(obj.id)
+            self._dirty.add(obj.id)
         if self.refine_every and self.n_frames % self.refine_every == 0:
             self.refine()
         return touched
 
-    def refine(self) -> None:
-        """Merge objects that now overlap, then drop small detached blobs from every object."""
-        merged = True
-        while merged:
-            merged = False
-            objs = sorted(self.objects.values(), key=lambda o: -len(o.points))
-            for i, a in enumerate(objs):
-                for b in objs[i + 1:]:
-                    if self._similar(a, b.points, b.label, b.clip):
-                        self._fuse(a, b)
-                        del self.objects[b.id]
-                        self.stats["refine_merges"] += 1
-                        merged = True
-                        break
-                if merged:
-                    break
-        for o in self.objects.values():
-            o.points = g.denoise(o.points, self.cluster_voxel)
+    def refine(self, full: bool = False) -> None:
+        """Merge objects that now overlap, then drop small detached blobs.
+
+        Only objects that changed since the last refine are checked (against all others,
+        pre-filtered by bounding box), so the cost grows with what was just seen, not with
+        the size of the whole map. full=True checks everything (used before saving)."""
+        todo = set(self.objects) if full else set(self._dirty) & set(self.objects)
+        self._dirty.clear()
+        checked = set()
+        ids = list(self.objects)
+        row = {oid: k for k, oid in enumerate(ids)}
+        lo = np.array([self.objects[i].points.min(axis=0) for i in ids]).reshape(-1, 3)
+        hi = np.array([self.objects[i].points.max(axis=0) for i in ids]).reshape(-1, 3)
+        while todo:
+            oid = todo.pop()
+            a = self.objects.get(oid)
+            if a is None:
+                continue
+            checked.add(oid)
+            r = row[oid]
+            near = np.all((lo <= hi[r] + self.voxel) & (hi >= lo[r] - self.voxel), axis=1)
+            near[r] = False
+            for k in np.flatnonzero(near):
+                b = self.objects.get(ids[k])
+                if b is None or not self._similar(a, b.points, b.label, b.clip):
+                    continue
+                keep, drop = (a, b) if len(a.points) >= len(b.points) else (b, a)
+                self._fuse(keep, drop)
+                del self.objects[drop.id]
+                self.stats["refine_merges"] += 1
+                kr, dr = row[keep.id], row[drop.id]
+                lo[kr], hi[kr] = keep.points.min(axis=0), keep.points.max(axis=0)
+                lo[dr], hi[dr] = np.inf, -np.inf               # dropped: never "near" again
+                todo.add(keep.id)                               # it grew: check it again
+                todo.discard(drop.id)
+                checked.add(keep.id)
+                break
+        for oid in checked:
+            o = self.objects.get(oid)
+            if o is not None:
+                o.points = g.denoise(o.points, self.cluster_voxel)
 
     def stable_objects(self) -> list[MapObject]:
         return [o for o in self.objects.values() if o.n_views >= self.min_views]

@@ -82,7 +82,7 @@ def main():
         times.append(time.perf_counter() - t)
     if not times:
         raise SystemExit("no usable keyframes (need camera_pose + K in the json, _depth.npy and _masks.npz)")
-    m.refine()
+    m.refine(full=True)
     m.save(os.path.join(a.out, "objects"))
     stable = m.stable_objects()
     topdown(stable, os.path.join(a.out, "objects_topdown.png"))

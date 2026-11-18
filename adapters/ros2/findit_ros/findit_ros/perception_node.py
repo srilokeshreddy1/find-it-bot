@@ -294,6 +294,8 @@ def main():
         pass
     finally:
         node.worker.shutdown(wait=True)
+        if node.map_objects and node.objects.n_frames:
+            node.objects.refine(full=True)             # final clean-up pass over the whole map
         node.save_objects()
         if node.map_objects and node.objects.n_frames:
             node.get_logger().info(f"saved {len(node.objects.stable_objects())} stable objects to "

@@ -45,7 +45,10 @@ class FrontierExplorer(Node):
         self.robot_frame = p("robot_frame", "base_link").value
         self.min_frontier_size = p("min_frontier_size", 20).value       # cells (20 = 1 m at 5 cm)
         self.clearance_m = p("clearance_m", 0.3).value
-        self.goal_timeout_s = p("goal_timeout_s", 60.0).value          # wall-clock
+        # goal timeout in ROS (sim) time, scaled with distance: a fixed wall-clock
+        # timeout killed every goal > ~20 m away (0.5 m/s at ~0.7x real time)
+        self.goal_timeout_s = p("goal_timeout_s", 40.0).value          # base, sim seconds
+        self.goal_timeout_per_m = p("goal_timeout_per_m", 4.0).value   # + per metre of straight-line distance
         self.explored_radius_m = p("explored_radius_m", 0.75).value
         self.empty_cycles_to_finish = p("empty_cycles_to_finish", 5).value
         # a failed goal blacklists this whole area: frontier goal points shift as
@@ -68,6 +71,7 @@ class FrontierExplorer(Node):
         self.goal_handle = None
         self.goal_xy = None
         self.goal_sent_at = 0.0
+        self.goal_timeout_cur = self.goal_timeout_s
         self.cancelled_by_us = False
         self.blacklist = []
         self.empty_cycles = 0
@@ -123,8 +127,11 @@ class FrontierExplorer(Node):
         self.empty_cycles = 0
         self._send_goal(target.goal, robot, target.size, len(frontiers))
 
+    def _sim_now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
     def _check_active_goal(self, frontiers):
-        timed_out = time.monotonic() - self.goal_sent_at > self.goal_timeout_s
+        timed_out = self._sim_now() - self.goal_sent_at > self.goal_timeout_cur
         if not self._goal_still_frontier(frontiers):
             self.get_logger().info("Goal area already mapped, choosing a new frontier")
             self._cancel()
@@ -154,13 +161,14 @@ class FrontierExplorer(Node):
         pose.pose.orientation.w = math.cos(yaw / 2)
 
         self.goal_xy = xy
-        self.goal_sent_at = time.monotonic()
+        self.goal_sent_at = self._sim_now()
         self.cancelled_by_us = False
         self.goals_sent += 1
         dist = math.hypot(xy[0] - robot[0], xy[1] - robot[1])
+        self.goal_timeout_cur = self.goal_timeout_s + self.goal_timeout_per_m * dist
         self.get_logger().info(
             f"Goal #{self.goals_sent}: ({xy[0]:.2f}, {xy[1]:.2f}), {dist:.1f} m away, "
-            f"frontier size {size}, {n_frontiers} frontiers left")
+            f"frontier size {size}, {n_frontiers} frontiers left, timeout {self.goal_timeout_cur:.0f} s")
         self.goal_handle = PENDING
         self.goal_seq += 1
         seq = self.goal_seq

@@ -78,7 +78,7 @@ class PerceptionNode(Node):
                                  min_score=p("min_score", 0.4).value,
                                  min_z=p("min_z", 0.05).value, max_z=p("max_z", 2.5).value)
         self.save_objects_every = p("save_objects_every", 5).value
-        self.clip_weight = p("clip_weight", 0.5).value          # CLIP second opinion on object labels
+        self.clip_weight = p("clip_weight", 0.0).value          # CLIP second opinion on labels: off, it did not help (Day 4 eval)
         self.cam_info = None
         if self.map_objects:
             os.makedirs(self.objects_dir, exist_ok=True)

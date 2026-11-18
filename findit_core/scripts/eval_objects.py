@@ -15,7 +15,7 @@ import json
 import numpy as np
 
 from findit_core.eval.gt_classes import MAIN
-from findit_core.eval.metrics import evaluate, reclassify, visible_gt
+from findit_core.eval.metrics import evaluate, merge_fragments, reclassify, visible_gt
 
 
 def main():
@@ -24,6 +24,8 @@ def main():
     ap.add_argument("gt")
     ap.add_argument("--dist", type=float, default=0.75,
                     help="metres; centroids of objects seen from one side sit off the box centre")
+    ap.add_argument("--keep-pieces", action="store_true",
+                    help="don't join touching ground-truth pieces of one piece of furniture")
     ap.add_argument("--all-classes", action="store_true",
                     help="also score small things (cups, books, keyboards, bottles) the map can't hold")
     ap.add_argument("--lenient", action="store_true", help="desk and table count as one class")
@@ -32,10 +34,14 @@ def main():
     a = ap.parse_args()
     pred = json.load(open(a.pred))["objects"]
     gt = reclassify(json.load(open(a.gt))["objects"])
+    n_raw = len(gt)
+    if not a.keep_pieces:
+        gt = merge_fragments(gt, lenient=a.lenient)
     classes = None if a.all_classes else MAIN
     n_gt, n_pred, tp, dup, fp, confusion, offsets = evaluate(pred, gt, a.dist, a.lenient, classes)
     n_struct = sum(1 for o in pred if o.get("kind") == "structure")
-    print(f"map: {len(pred)} objects ({n_struct} structure, not scored); GT: {len(gt)} assets; "
+    print(f"map: {len(pred)} objects ({n_struct} structure, not scored); GT: {len(gt)} objects "
+          f"({n_raw} assets{'' if a.keep_pieces else ', touching pieces joined'}); "
           f"match distance {a.dist} m{'; desk = table' if a.lenient else ''}\n")
 
     print(f"{'class':20s} {'GT':>4s} {'map':>4s} {'TP':>4s} {'dup':>4s} {'FP':>4s} {'prec':>6s} {'recall':>6s}")

@@ -85,7 +85,11 @@ class PerceptionNode(Node):
 
         self.get_logger().info(f"Loading models (prompts: {', '.join(self.prompts)}) ...")
         t = time.perf_counter()
-        self.pipe = PerceptionPipeline()
+        # detector: YOLO-World since the Day 4 comparison (same F1 as Grounding DINO tiny, higher precision,
+        # 20 Hz vs 5.8 Hz, less GPU). Grounding DINO: -p detector:=IDEA-Research/grounding-dino-tiny -p box_threshold:=0.3
+        detector = p("detector", "yoloworld:yolov8x-worldv2.pt").value
+        box_threshold = p("box_threshold", 0.10).value
+        self.pipe = PerceptionPipeline(detector_id=detector, box_threshold=box_threshold)
         self.get_logger().info(f"Models loaded in {time.perf_counter() - t:.1f} s on {self.pipe.device}")
         if self.map_objects and self.clip_weight > 0:
             feats = self.pipe.encode_text([CLIP_TEMPLATE.format(x) for x in self.prompts])

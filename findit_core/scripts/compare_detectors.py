@@ -23,7 +23,7 @@ import time
 import numpy as np
 from PIL import Image
 
-from findit_core.eval.metrics import reclassify, summary
+from findit_core.eval.metrics import merge_fragments, reclassify, summary
 from findit_core.mapping import ObjectMap
 from findit_core.perception.prompts import OFFICE_PROMPTS
 
@@ -138,7 +138,7 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="stop after n keyframes (quick tests)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    gt = reclassify(json.load(open(a.gt))["objects"])
+    gt = merge_fragments(reclassify(json.load(open(a.gt))["objects"]))
 
     results = []
     for name in a.detectors:

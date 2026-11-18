@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from .gt_classes import MAIN, STRUCTURE, classify_name
+from .gt_classes import MAIN, STRUCTURE, classify_name, modular_family
 
 # predicted label -> ground-truth class
 SAME = {"office chair": "chair", "chair": "chair", "elevator": "elevator door"}
@@ -35,6 +35,42 @@ def reclassify(gt):
         c = classify_name(g["name"])
         if c is not None:
             out.append({**g, "class": c, "kind": "structure" if c in STRUCTURE else "object"})
+    return out
+
+
+def merge_fragments(gt, gap=0.15, lenient=True):
+    """Join ground-truth pieces of one piece of furniture: same modular asset family (gt_classes.MODULAR),
+    boxes touching (within `gap` metres). The Office builds a round meeting table from ~17 SM_TableRound_*
+    modules and the reception counter from ~11 pieces; the map rightly finds one table there, which could
+    only ever match one piece. Separate desks, chairs and sofas that merely stand side by side stay separate."""
+    n = len(gt)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    lo = np.array([g["bbox_min"] for g in gt]) if n else np.zeros((0, 3))
+    hi = np.array([g["bbox_max"] for g in gt]) if n else np.zeros((0, 3))
+    fam = [modular_family(g.get("name", "")) for g in gt]
+    for i in range(n):
+        touch = np.all((lo <= hi[i] + gap) & (hi >= lo[i] - gap), axis=1)
+        for j in np.flatnonzero(touch):
+            if j > i and fam[i] is not None and fam[j] == fam[i]:
+                parent[find(j)] = find(i)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    out = []
+    for idx in groups.values():
+        g0 = gt[idx[0]]
+        if len(idx) == 1:
+            out.append(g0)
+            continue
+        out.append({**g0, "name": f"{g0['name']} (+{len(idx) - 1} pieces)",
+                    "bbox_min": lo[idx].min(axis=0).tolist(), "bbox_max": hi[idx].max(axis=0).tolist(),
+                    "pieces": len(idx)})
     return out
 
 

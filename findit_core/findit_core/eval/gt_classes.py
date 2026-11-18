@@ -47,6 +47,19 @@ MAIN = {"chair", "sofa", "computer monitor", "television", "desk", "table", "pot
         "computer tower", "lamp"}
 
 
+# asset families that build ONE piece of furniture out of several prims (checked in the Office scene:
+# a round meeting table = ~17 SM_TableRound_* modules / corners / overlays, the reception counter =
+# ~11 SM_ReceptionTable* pieces). Only these are joined; neighbouring desks, chairs and sofas stay separate.
+MODULAR = ("TableRound", "ReceptionTable")
+
+
+def modular_family(name: str) -> str | None:
+    for fam in MODULAR:
+        if fam.lower() in name.lower():
+            return fam
+    return None
+
+
 def tokens(name: str) -> set[str]:
     name = re.sub(r"([a-z])([A-Z])", r"\1 \2", name)
     toks = [t.lower() for t in re.split(r"[^A-Za-z]+", name) if t]

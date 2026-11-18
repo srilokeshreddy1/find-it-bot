@@ -1,7 +1,11 @@
-"""Grounding DINO -> SAM 2 -> CLIP, on one RGB image.
+"""Open-vocabulary detector -> SAM 2 -> CLIP, on one RGB image.
 
 Models (Hugging Face / open_clip, downloaded on first use):
-  detector:  IDEA-Research/grounding-dino-tiny     (open-vocabulary boxes from text)
+  detector:  IDEA-Research/grounding-dino-tiny     (open-vocabulary boxes from text; default)
+             other choices via `detector_id` (compared offline on Day 4):
+               "IDEA-Research/grounding-dino-base"           Grounding DINO, bigger backbone
+               "owlv2:google/owlv2-base-patch16-ensemble"    OWLv2 (Transformers)
+               "yoloworld:yolov8x-worldv2.pt"                YOLO-World (needs `pip install ultralytics`)
   segmenter: facebook/sam2.1-hiera-small           (pixel mask per box)
   embedder:  OpenCLIP ViT-B-32, laion2b_s34b_b79k  (512-d feature per object crop)
 """
@@ -44,8 +48,21 @@ class PerceptionPipeline:
         self.cross_label_iou = cross_label_iou
         self.timings: dict[str, float] = {}
 
-        self.det_processor = AutoProcessor.from_pretrained(detector_id)
-        self.detector = AutoModelForZeroShotObjectDetection.from_pretrained(detector_id).to(self.device).eval()
+        self.detector_id = detector_id
+        if detector_id.startswith("owlv2:"):
+            from transformers import Owlv2ForObjectDetection, Owlv2Processor
+            self.backend = "owlv2"
+            self.det_processor = Owlv2Processor.from_pretrained(detector_id.split(":", 1)[1])
+            self.detector = Owlv2ForObjectDetection.from_pretrained(detector_id.split(":", 1)[1]).to(self.device).eval()
+        elif detector_id.startswith("yoloworld:"):
+            from ultralytics import YOLOWorld
+            self.backend = "yoloworld"
+            self.detector = YOLOWorld(detector_id.split(":", 1)[1])
+            self._yolo_classes = None
+        else:
+            self.backend = "gdino"
+            self.det_processor = AutoProcessor.from_pretrained(detector_id)
+            self.detector = AutoModelForZeroShotObjectDetection.from_pretrained(detector_id).to(self.device).eval()
 
         self.use_sam = use_sam
         if use_sam:
@@ -92,25 +109,14 @@ class PerceptionPipeline:
     def _detect(self, image: Image.Image, prompts: list[str]) -> list[Detection]:
         import torchvision
 
-        # Grounding DINO wants lowercase phrases separated by ". "
-        text = ". ".join(p.lower().strip() for p in prompts) + "."
-        inputs = self.det_processor(images=image, text=text, return_tensors="pt").to(self.device)
-        outputs = self.detector(**inputs)
+        raw = {"gdino": self._raw_gdino, "owlv2": self._raw_owlv2, "yoloworld": self._raw_yoloworld}[self.backend]
+        boxes, scores, labels = raw(image, prompts)
         w, h = image.size
-        try:
-            res = self.det_processor.post_process_grounded_object_detection(
-                outputs, inputs.input_ids, threshold=self.box_threshold,
-                text_threshold=self.text_threshold, target_sizes=[(h, w)])[0]
-        except TypeError:  # older transformers used box_threshold=
-            res = self.det_processor.post_process_grounded_object_detection(
-                outputs, inputs.input_ids, box_threshold=self.box_threshold,
-                text_threshold=self.text_threshold, target_sizes=[(h, w)])[0]
-        labels = res["text_labels"] if "text_labels" in res else res["labels"]
-        boxes, scores = res["boxes"].float(), res["scores"].float()
         if len(boxes) == 0:
             return []
 
         # drop empty labels and boxes covering most of the image
+        boxes, scores = boxes.to(self.device), scores.to(self.device)
         area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
         keep = (area / (w * h) <= self.max_box_area_ratio)
         keep &= torch.tensor([bool(str(l).strip()) for l in labels], device=keep.device)
@@ -149,6 +155,50 @@ class PerceptionPipeline:
         f = torch.nn.functional.normalize(f, dim=-1).cpu().numpy()
         for d, e in zip(dets, f):
             d.clip = e
+
+    def _raw_gdino(self, image, prompts):
+        """Grounding DINO: all prompts in one pass, as 'a. b. c.'"""
+        text = ". ".join(p.lower().strip() for p in prompts) + "."
+        inputs = self.det_processor(images=image, text=text, return_tensors="pt").to(self.device)
+        outputs = self.detector(**inputs)
+        w, h = image.size
+        try:
+            res = self.det_processor.post_process_grounded_object_detection(
+                outputs, inputs.input_ids, threshold=self.box_threshold,
+                text_threshold=self.text_threshold, target_sizes=[(h, w)])[0]
+        except TypeError:  # older transformers used box_threshold=
+            res = self.det_processor.post_process_grounded_object_detection(
+                outputs, inputs.input_ids, box_threshold=self.box_threshold,
+                text_threshold=self.text_threshold, target_sizes=[(h, w)])[0]
+        labels = res["text_labels"] if "text_labels" in res else res["labels"]
+        return res["boxes"].float(), res["scores"].float(), [str(x) for x in labels]
+
+    def _raw_owlv2(self, image, prompts):
+        """OWLv2: one query per prompt. It pads the image to a square, so boxes refer to that square."""
+        inputs = self.det_processor(text=[[f"a photo of a {p}" for p in prompts]], images=image,
+                                    return_tensors="pt").to(self.device)
+        outputs = self.detector(**inputs)
+        w, h = image.size
+        side = max(w, h)
+        pp = getattr(self.det_processor, "post_process_grounded_object_detection", None) \
+            or self.det_processor.post_process_object_detection
+        res = pp(outputs=outputs, threshold=self.box_threshold, target_sizes=torch.tensor([[side, side]]))[0]
+        idx = res["labels"].tolist()
+        boxes = res["boxes"].float()
+        boxes[:, 0::2] = boxes[:, 0::2].clamp(0, w)
+        boxes[:, 1::2] = boxes[:, 1::2].clamp(0, h)
+        return boxes, res["scores"].float(), [prompts[i] for i in idx]
+
+    def _raw_yoloworld(self, image, prompts):
+        """YOLO-World (ultralytics): the class list is baked into the model once per prompt set."""
+        if self._yolo_classes != list(prompts):
+            self.detector.set_classes(list(prompts))
+            self._yolo_classes = list(prompts)
+        r = self.detector.predict(image, conf=self.box_threshold, verbose=False,
+                                  device=0 if self.device.startswith("cuda") else "cpu")[0]
+        b = r.boxes
+        boxes = b.xyxy.float().to(self.device)
+        return boxes, b.conf.float().to(self.device), [prompts[int(i)] for i in b.cls.tolist()]
 
     @staticmethod
     def _canonical(label: str, prompts: list[str]) -> str:

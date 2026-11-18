@@ -68,13 +68,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("keyframes")
     ap.add_argument("--out", default="data/objects_replay")
-    ap.add_argument("--min-views", type=int, default=2)
+    ap.add_argument("--min-views", type=int, default=3)
+    ap.add_argument("--min-score", type=float, default=0.4)
+    ap.add_argument("--min-z", type=float, default=0.05)
+    ap.add_argument("--max-z", type=float, default=2.5)
     ap.add_argument("--merge-clip", type=float, default=0.8)
     ap.add_argument("--merge-overlap", type=float, default=0.25)
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
-    m = ObjectMap(min_views=a.min_views, merge_clip=a.merge_clip, merge_overlap=a.merge_overlap)
+    m = ObjectMap(min_views=a.min_views, min_score=a.min_score, min_z=a.min_z, max_z=a.max_z,
+                  merge_clip=a.merge_clip, merge_overlap=a.merge_overlap)
     times = []
     for name, dets, depth, K, T in load_keyframes(a.keyframes):
         t = time.perf_counter()
@@ -87,7 +91,8 @@ def main():
     stable = m.stable_objects()
     topdown(stable, os.path.join(a.out, "objects_topdown.png"))
     print(f"{len(times)} keyframes, {m.stats['detections']} detections, mapping {np.mean(times) * 1000:.0f} ms/keyframe")
-    print(f"objects: {len(m.objects)} total, {len(stable)} stable (seen in >= {a.min_views} keyframes)")
+    print(f"objects: {len(m.objects)} total, {len(stable)} stable "
+          f"(seen in >= {a.min_views} keyframes, best score >= {a.min_score})")
     print("stats:", m.stats)
     for label, n in Counter(o.label for o in stable).most_common():
         print(f"  {label:20s} {n}")

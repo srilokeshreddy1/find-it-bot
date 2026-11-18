@@ -67,7 +67,8 @@ class ObjectMap:
     def __init__(self, voxel: float = 0.05, cluster_voxel: float = 0.1, stride: int = 2, erode_px: int = 2,
                  min_depth: float = 0.2, max_depth: float = 6.0, min_points: int = 15,
                  max_extent: float = 4.0, merge_overlap: float = 0.25, merge_clip: float = 0.8,
-                 min_views: int = 2, refine_every: int = 5):
+                 min_views: int = 3, min_score: float = 0.4, min_z: float = 0.05, max_z: float = 2.5,
+                 refine_every: int = 5):
         self.voxel, self.stride, self.erode_px = voxel, stride, erode_px
         # connectivity grid for blob clustering: coarser than `voxel`, because far away the
         # sampled pixels are further apart than 5 cm and an object would fall apart
@@ -76,11 +77,14 @@ class ObjectMap:
         self.max_extent = max_extent            # metres: bigger blobs are floor/wall false positives
         self.merge_overlap, self.merge_clip = merge_overlap, merge_clip
         self.min_views, self.refine_every = min_views, refine_every
+        self.min_score = min_score              # stable objects need one detection at least this confident
+        # height band in the map frame (floor at z = 0): drops floor "tables"/"rugs" and ceiling lights
+        self.min_z, self.max_z = min_z, max_z
         self.objects: dict[int, MapObject] = {}
         self._dirty: set[int] = set()           # objects created / grown since the last refine()
         self._next_id = 0
         self.n_frames = 0
-        self.stats = {"detections": 0, "too_few_points": 0, "too_big": 0, "new": 0, "merged": 0,
+        self.stats = {"detections": 0, "too_few_points": 0, "too_big": 0, "outside_height_band": 0, "new": 0, "merged": 0,
                       "refine_merges": 0}
 
     # ------------------------------------------------------------------ public
@@ -96,6 +100,11 @@ class ObjectMap:
                 continue
             pts = g.backproject(depth, det.mask, K, T_world_cam, self.stride, self.erode_px,
                                 self.min_depth, self.max_depth)
+            n_raw = len(pts)
+            pts = pts[(pts[:, 2] >= self.min_z) & (pts[:, 2] <= self.max_z)]
+            if n_raw >= self.min_points and len(pts) < self.min_points:
+                self.stats["outside_height_band"] += 1
+                continue
             pts = g.largest_cluster(g.voxel_downsample(pts, self.voxel), self.cluster_voxel)
             if len(pts) < self.min_points:
                 self.stats["too_few_points"] += 1
@@ -159,11 +168,13 @@ class ObjectMap:
                 o.points = g.denoise(o.points, self.cluster_voxel)
 
     def stable_objects(self) -> list[MapObject]:
-        return [o for o in self.objects.values() if o.n_views >= self.min_views]
+        return [o for o in self.objects.values()
+                if o.n_views >= self.min_views and o.best_score >= self.min_score]
 
     def to_json(self, stable_only: bool = True) -> dict:
         objs = self.stable_objects() if stable_only else list(self.objects.values())
         return {"frames": self.n_frames, "voxel": self.voxel, "min_views": self.min_views,
+                "min_score": self.min_score, "height_band": [self.min_z, self.max_z],
                 "n_objects_total": len(self.objects), "stats": dict(self.stats),
                 "objects": [o.to_dict() for o in sorted(objs, key=lambda o: o.id)]}
 

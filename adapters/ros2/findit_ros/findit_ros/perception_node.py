@@ -75,7 +75,9 @@ class PerceptionNode(Node):
         self.objects_dir = os.path.expanduser(p("objects_dir", "~/find-it-bot/data/objects").value)
         self.objects = ObjectMap(voxel=p("voxel", 0.05).value,
                                  max_depth=p("max_depth", 6.0).value,
-                                 min_views=p("min_views", 2).value)
+                                 min_views=p("min_views", 3).value,
+                                 min_score=p("min_score", 0.4).value,
+                                 min_z=p("min_z", 0.05).value, max_z=p("max_z", 2.5).value)
         self.save_objects_every = p("save_objects_every", 5).value
         self.cam_info = None
         if self.map_objects:

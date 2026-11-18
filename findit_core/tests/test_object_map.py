@@ -4,10 +4,20 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from findit_core.mapping import ObjectMap
+from findit_core.mapping import ObjectMap as _ObjectMap
 from findit_core.mapping import geometry as g
 
 W, H = 160, 100
+
+
+def ObjectMap(**kw):
+    """Test scenes use the camera frame as the world (z = forward): no height band, no score gate
+    unless a test asks for them."""
+    kw.setdefault("min_z", -1e9)
+    kw.setdefault("max_z", 1e9)
+    kw.setdefault("min_score", 0.0)
+    kw.setdefault("min_views", 2)
+    return _ObjectMap(**kw)
 K = np.array([[100.0, 0, W / 2], [0, 100.0, H / 2], [0, 0, 1]])
 
 
@@ -166,3 +176,25 @@ def test_refine_joins_objects_bridged_by_a_later_view():
     assert len(m.objects) == 2           # the middle view joined one side only
     m.refine()
     assert len(m.objects) == 1 and m.stats["refine_merges"] == 1
+
+
+def test_height_band_drops_floor_and_ceiling_detections():
+    # world z = camera z here, so put the "floor" and "ceiling" planes at z = 0.02 and 3.0
+    m = ObjectMap(min_views=1, min_z=0.05, max_z=2.5)
+    floor = np.full((H, W), 0.3)                       # depth irrelevant: shift the pose instead
+    T = pose(0, 0, -0.28)                              # points end up at world z = 0.02
+    m.integrate([Det("table", 0.5, np.ones((H, W), bool), None)], floor, K, T)
+    T = pose(0, 0, 2.7)                                # points at world z = 3.0
+    m.integrate([Det("lamp", 0.5, np.ones((H, W), bool), None)], floor, K, T)
+    assert len(m.objects) == 0 and m.stats["outside_height_band"] == 2
+
+
+def test_stable_needs_views_and_a_confident_detection():
+    m = ObjectMap(min_views=2, min_score=0.4)
+    for x, score in ((0.0, 0.32), (0.1, 0.35)):
+        depth, (mask,) = render([CHAIR], pose(x))
+        m.integrate([Det("chair", score, mask, unit([1, 0, 0]))], depth, K, pose(x))
+    assert len(m.objects) == 1 and m.stable_objects() == []    # seen twice, but only weakly
+    depth, (mask,) = render([CHAIR], pose(0.2))
+    m.integrate([Det("chair", 0.55, mask, unit([1, 0, 0]))], depth, K, pose(0.2))
+    assert len(m.stable_objects()) == 1

@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from findit_core.mapping import ObjectMap
+from findit_core.perception.prompts import CLIP_TEMPLATE, OFFICE_PROMPTS
 
 
 def load_keyframes(folder):
@@ -74,11 +75,22 @@ def main():
     ap.add_argument("--max-z", type=float, default=2.5)
     ap.add_argument("--merge-clip", type=float, default=0.8)
     ap.add_argument("--merge-overlap", type=float, default=0.25)
+    ap.add_argument("--clip-weight", type=float, default=0.0,
+                    help="CLIP second opinion on labels (0 = off; the live node uses 0.5)")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
     m = ObjectMap(min_views=a.min_views, min_score=a.min_score, min_z=a.min_z, max_z=a.max_z,
                   merge_clip=a.merge_clip, merge_overlap=a.merge_overlap)
+    if a.clip_weight > 0:
+        import open_clip
+        import torch
+        model, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k")
+        tok = open_clip.get_tokenizer("ViT-B-32")
+        with torch.no_grad():
+            f = model.encode_text(tok([CLIP_TEMPLATE.format(x) for x in OFFICE_PROMPTS])).float()
+        m.set_text_features(OFFICE_PROMPTS, torch.nn.functional.normalize(f, dim=-1).numpy(), a.clip_weight)
+        print(f"CLIP label check on: weight {a.clip_weight}, {len(OFFICE_PROMPTS)} labels")
     times = []
     for name, dets, depth, K, T in load_keyframes(a.keyframes):
         t = time.perf_counter()
@@ -88,11 +100,13 @@ def main():
         raise SystemExit("no usable keyframes (need camera_pose + K in the json, _depth.npy and _masks.npz)")
     m.refine(full=True)
     m.save(os.path.join(a.out, "objects"))
-    stable = m.stable_objects()
+    stable = m.stable_objects(include_structure=False)
+    n_struct = len(m.stable_objects()) - len(stable)
     topdown(stable, os.path.join(a.out, "objects_topdown.png"))
     print(f"{len(times)} keyframes, {m.stats['detections']} detections, mapping {np.mean(times) * 1000:.0f} ms/keyframe")
     print(f"objects: {len(m.objects)} total, {len(stable)} stable "
-          f"(seen in >= {a.min_views} keyframes, best score >= {a.min_score})")
+          f"(seen in >= {a.min_views} keyframes, best score >= {a.min_score}), "
+          f"plus {n_struct} structure (doors, lifts, walls)")
     print("stats:", m.stats)
     for label, n in Counter(o.label for o in stable).most_common():
         print(f"  {label:20s} {n}")

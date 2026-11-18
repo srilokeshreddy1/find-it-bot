@@ -39,7 +39,8 @@ def object_markers(objects, frame_id: str, stamp, max_points: int = 400) -> Mark
         box.pose.position = Point(x=float(centre[0]), y=float(centre[1]), z=float(centre[2]))
         box.pose.orientation.w = 1.0
         box.scale.x, box.scale.y, box.scale.z = (float(v) for v in size)
-        box.color = label_color(o.label, 0.25)
+        structure = getattr(o, "kind", "object") == "structure"
+        box.color = ColorRGBA(r=0.6, g=0.6, b=0.6, a=0.2) if structure else label_color(o.label, 0.25)
         box.lifetime = life
         arr.markers.append(box)
 
@@ -62,7 +63,7 @@ def object_markers(objects, frame_id: str, stamp, max_points: int = 400) -> Mark
         cloud.ns, cloud.id, cloud.type, cloud.action = "points", o.id, Marker.POINTS, Marker.ADD
         cloud.pose.orientation.w = 1.0
         cloud.scale.x = cloud.scale.y = 0.04
-        cloud.color = label_color(o.label, 0.9)
+        cloud.color = ColorRGBA(r=0.6, g=0.6, b=0.6, a=0.6) if structure else label_color(o.label, 0.9)
         cloud.points = [Point(x=float(p[0]), y=float(p[1]), z=float(p[2])) for p in pts]
         cloud.lifetime = life
         arr.markers.append(cloud)

@@ -32,16 +32,24 @@ class MapObject:
     first_seen: int = 0                     # keyframe index
     last_seen: int = 0
     best_score: float = 0.0
+    clip_label: str | None = None           # final label after the CLIP second opinion (if enabled)
+    clip_probs: dict = field(default_factory=dict)
+    kind: str = "object"                    # "object" or "structure" (door, elevator door, wall, ...)
 
     @property
-    def label(self) -> str:
+    def det_label(self) -> str:
+        """Label from the detector votes alone."""
         return max(self.label_votes, key=self.label_votes.get)
 
     @property
+    def label(self) -> str:
+        return self.clip_label or self.det_label
+
+    @property
     def confidence(self) -> float:
-        """Share of the label votes that went to the winning label."""
+        """Share of the detector votes that went to the detector's label."""
         total = sum(self.label_votes.values())
-        return self.label_votes[self.label] / total if total else 0.0
+        return self.label_votes[self.det_label] / total if total else 0.0
 
     @property
     def centroid(self) -> np.ndarray:
@@ -54,7 +62,9 @@ class MapObject:
     def to_dict(self) -> dict:
         lo, hi = self.bbox
         return {
-            "id": self.id, "label": self.label, "confidence": round(self.confidence, 3),
+            "id": self.id, "label": self.label, "kind": self.kind, "det_label": self.det_label,
+            "confidence": round(self.confidence, 3),
+            "clip_top": {k: round(v, 3) for k, v in sorted(self.clip_probs.items(), key=lambda kv: -kv[1])[:3]},
             "label_votes": {k: round(v, 3) for k, v in sorted(self.label_votes.items(), key=lambda kv: -kv[1])},
             "centroid": [round(float(v), 3) for v in self.centroid],
             "bbox_min": [round(float(v), 3) for v in lo], "bbox_max": [round(float(v), 3) for v in hi],
@@ -68,7 +78,8 @@ class ObjectMap:
                  min_depth: float = 0.2, max_depth: float = 6.0, min_points: int = 15,
                  max_extent: float = 4.0, merge_overlap: float = 0.25, merge_clip: float = 0.8,
                  min_views: int = 3, min_score: float = 0.4, min_z: float = 0.05, max_z: float = 2.5,
-                 refine_every: int = 5):
+                 refine_every: int = 5, structure_labels=("door", "elevator door", "wall", "window",
+                                                          "glass partition")):
         self.voxel, self.stride, self.erode_px = voxel, stride, erode_px
         # connectivity grid for blob clustering: coarser than `voxel`, because far away the
         # sampled pixels are further apart than 5 cm and an object would fall apart
@@ -80,6 +91,10 @@ class ObjectMap:
         self.min_score = min_score              # stable objects need one detection at least this confident
         # height band in the map frame (floor at z = 0): drops floor "tables"/"rugs" and ceiling lights
         self.min_z, self.max_z = min_z, max_z
+        self.structure_labels = set(structure_labels)
+        self.text_labels: list[str] = []        # CLIP second opinion: label vocabulary ...
+        self.text_feats: np.ndarray | None = None   # ... and its L2-normalised text embeddings
+        self.clip_weight = 0.0                   # 0 = detector votes only, 1 = CLIP only
         self.objects: dict[int, MapObject] = {}
         self._dirty: set[int] = set()           # objects created / grown since the last refine()
         self._next_id = 0
@@ -123,7 +138,33 @@ class ObjectMap:
             self._dirty.add(obj.id)
         if self.refine_every and self.n_frames % self.refine_every == 0:
             self.refine()
+        self.update_labels(touched)
         return touched
+
+    # ----------------------------------------------------- labels (CLIP check)
+    def set_text_features(self, labels, feats, weight: float = 0.5) -> None:
+        """Enable the CLIP second opinion: per object, final label = argmax over `labels` of
+        (1 - weight) * detector vote share + weight * CLIP probability (softmax of 100 * cos)."""
+        self.text_labels = list(labels)
+        f = np.asarray(feats, dtype=np.float64)
+        self.text_feats = f / np.linalg.norm(f, axis=1, keepdims=True)
+        self.clip_weight = weight
+        self.update_labels()
+
+    def update_labels(self, ids=None) -> None:
+        objs = self.objects.values() if ids is None else [self.objects[i] for i in ids if i in self.objects]
+        for o in objs:
+            o.clip_label, o.clip_probs = None, {}
+            if self.text_feats is not None and o.clip is not None and self.clip_weight > 0:
+                logits = 100.0 * (self.text_feats @ o.clip)
+                p = np.exp(logits - logits.max())
+                p /= p.sum()
+                total = sum(o.label_votes.values()) or 1.0
+                score = {lab: (1 - self.clip_weight) * o.label_votes.get(lab, 0.0) / total
+                         + self.clip_weight * float(pk) for lab, pk in zip(self.text_labels, p)}
+                o.clip_label = max(score, key=score.get)
+                o.clip_probs = {lab: float(pk) for lab, pk in zip(self.text_labels, p)}
+            o.kind = "structure" if o.label in self.structure_labels else "object"
 
     def refine(self, full: bool = False) -> None:
         """Merge objects that now overlap, then drop small detached blobs.
@@ -166,10 +207,12 @@ class ObjectMap:
             o = self.objects.get(oid)
             if o is not None:
                 o.points = g.denoise(o.points, self.cluster_voxel)
+        self.update_labels(checked)
 
-    def stable_objects(self) -> list[MapObject]:
+    def stable_objects(self, include_structure: bool = True) -> list[MapObject]:
         return [o for o in self.objects.values()
-                if o.n_views >= self.min_views and o.best_score >= self.min_score]
+                if o.n_views >= self.min_views and o.best_score >= self.min_score
+                and (include_structure or o.kind == "object")]
 
     def to_json(self, stable_only: bool = True) -> dict:
         objs = self.stable_objects() if stable_only else list(self.objects.values())
@@ -198,7 +241,7 @@ class ObjectMap:
         if np.any(plo > hi + self.voxel) or np.any(phi < lo - self.voxel):
             return None                                    # bounding boxes don't even touch
         sem = float(np.dot(clip, obj.clip)) if clip is not None and obj.clip is not None else 0.0
-        if label != obj.label and sem < self.merge_clip:
+        if label not in (obj.label, obj.det_label) and sem < self.merge_clip:
             return None                                    # different meaning: never merge
         geom = g.near_fraction(pts, obj.points, self.voxel)
         if geom < self.merge_overlap:

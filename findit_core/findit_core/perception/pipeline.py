@@ -29,6 +29,7 @@ class PerceptionPipeline:
         max_box_area_ratio: float = 0.6,   # drop "whole image" boxes (floor, wall, room)
         nms_iou: float = 0.5,
         max_detections: int = 25,
+        cross_label_iou: float = 0.8,
         use_sam: bool = True,
         use_clip: bool = True,
         half: bool = True,                 # fp16 autocast on CUDA (detector + SAM)
@@ -40,6 +41,7 @@ class PerceptionPipeline:
         self.half = half and self.device.startswith("cuda")
         self.box_threshold, self.text_threshold = box_threshold, text_threshold
         self.max_box_area_ratio, self.nms_iou, self.max_detections = max_box_area_ratio, nms_iou, max_detections
+        self.cross_label_iou = cross_label_iou
         self.timings: dict[str, float] = {}
 
         self.det_processor = AutoProcessor.from_pretrained(detector_id)
@@ -120,7 +122,10 @@ class PerceptionPipeline:
 
         # per-label NMS, then keep the best max_detections
         label_ids = torch.tensor([prompts.index(l) if l in prompts else -1 for l in labels], device=boxes.device)
-        keep = torchvision.ops.batched_nms(boxes, scores, label_ids, self.nms_iou)[: self.max_detections]
+        keep = torchvision.ops.batched_nms(boxes, scores, label_ids, self.nms_iou)
+        # one region, one label: the same box often comes back as "bookshelf" AND "elevator door";
+        # keep only the most confident label when boxes of different labels almost coincide
+        keep = keep[torchvision.ops.nms(boxes[keep], scores[keep], self.cross_label_iou)][: self.max_detections]
         return [Detection(labels[i], float(scores[i]), tuple(boxes[i].tolist())) for i in keep.tolist()]
 
     def _segment(self, image: Image.Image, dets: list[Detection]) -> None:

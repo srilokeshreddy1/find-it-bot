@@ -198,3 +198,19 @@ def test_stable_needs_views_and_a_confident_detection():
     depth, (mask,) = render([CHAIR], pose(0.2))
     m.integrate([Det("chair", 0.55, mask, unit([1, 0, 0]))], depth, K, pose(0.2))
     assert len(m.stable_objects()) == 1
+
+
+def test_clip_second_opinion_relabels_and_marks_structure():
+    labels = ["bookshelf", "elevator door", "chair"]
+    text = np.eye(3, 8)                                   # toy text embeddings, one axis per label
+    m = ObjectMap(min_views=1)
+    depth, (mask,) = render([CHAIR], pose())
+    looks_like_lift = unit([0.05, 1, 0, 0, 0, 0, 0, 0])  # crop feature close to "elevator door"
+    m.integrate([Det("bookshelf", 0.4, mask, looks_like_lift)], depth, K, pose())
+    (o,) = m.objects.values()
+    assert o.label == "bookshelf" and o.kind == "object"  # no CLIP check yet
+    m.set_text_features(labels, text, weight=0.7)
+    assert o.det_label == "bookshelf" and o.label == "elevator door" and o.kind == "structure"
+    assert m.stable_objects(include_structure=False) == []
+    m.set_text_features(labels, text, weight=0.0)        # weight 0 = detector only
+    assert o.label == "bookshelf"

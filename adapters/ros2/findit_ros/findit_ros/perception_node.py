@@ -40,15 +40,14 @@ from visualization_msgs.msg import MarkerArray
 
 from findit_core.mapping import ObjectMap
 from findit_core.perception import KeyframeSelector, PerceptionPipeline, draw_detections
+from findit_core.perception.prompts import CLIP_TEMPLATE, OFFICE_PROMPTS, STRUCTURE
 
 from .object_markers import object_markers, transform_to_matrix
 from .ros_image import depth_to_m, image_to_rgb, rgb_to_image
 
-# Office scene (Days 4-10). Warehouse prompts used on Day 3:
-# "forklift, cardboard box, barrel, pallet, shelf, fire extinguisher, trash bin, crate, bucket, ladder, chair, table"
-DEFAULT_PROMPTS = ("chair, office chair, desk, table, computer monitor, keyboard, sofa, potted plant, "
-                   "trash can, bookshelf, cabinet, whiteboard, television, clock, coffee machine, "
-                   "sink, fire extinguisher, printer, lamp, cup, bottle, book")
+# Office scene objects + "catch" words for building parts (findit_core.perception.prompts).
+# Warehouse (Day 3): findit_core.perception.prompts.WAREHOUSE_PROMPTS
+DEFAULT_PROMPTS = ", ".join(OFFICE_PROMPTS)
 
 
 class PerceptionNode(Node):
@@ -79,6 +78,7 @@ class PerceptionNode(Node):
                                  min_score=p("min_score", 0.4).value,
                                  min_z=p("min_z", 0.05).value, max_z=p("max_z", 2.5).value)
         self.save_objects_every = p("save_objects_every", 5).value
+        self.clip_weight = p("clip_weight", 0.5).value          # CLIP second opinion on object labels
         self.cam_info = None
         if self.map_objects:
             os.makedirs(self.objects_dir, exist_ok=True)
@@ -87,6 +87,11 @@ class PerceptionNode(Node):
         t = time.perf_counter()
         self.pipe = PerceptionPipeline()
         self.get_logger().info(f"Models loaded in {time.perf_counter() - t:.1f} s on {self.pipe.device}")
+        if self.map_objects and self.clip_weight > 0:
+            feats = self.pipe.encode_text([CLIP_TEMPLATE.format(x) for x in self.prompts])
+            self.objects.structure_labels = set(STRUCTURE)
+            self.objects.set_text_features(self.prompts, feats, self.clip_weight)
+            self.get_logger().info(f"CLIP label check on (weight {self.clip_weight}, {len(self.prompts)} labels)")
 
         self.img_pub = self.create_publisher(Image, "/findit/perception/image", 2)
         self.det_pub = self.create_publisher(String, "/findit/perception/detections", 10)

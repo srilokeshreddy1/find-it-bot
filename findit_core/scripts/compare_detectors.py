@@ -34,6 +34,7 @@ DETECTORS = {
     "owlv2": ("owlv2:google/owlv2-base-patch16-ensemble", 0.10),
     "yoloworld": ("yoloworld:yolov8x-worldv2.pt", 0.10),
 }
+WARMUP = 3                                                 # keyframes left out of the timings
 SCORE_GATES = [0.0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6]
 
 
@@ -70,14 +71,17 @@ def run_detector(name, args, gt):
     n_dets, n = 0, 0
     for rgb, depth, K, T in keyframes(args.keyframes, args.stride, args.limit):
         dets = pipe(rgb, OFFICE_PROMPTS)
+        warm = n >= WARMUP                              # first calls include one-time setup (CUDA, text encoding)
         for k in ("detect", "segment", "embed", "total"):
-            times[k].append(pipe.timings[k])
+            if warm:
+                times[k].append(pipe.timings[k])
         t = time.perf_counter()
         m.integrate(dets, depth, K, T)
-        times["map"].append(time.perf_counter() - t)
+        if warm:
+            times["map"].append(time.perf_counter() - t)
         n_dets += len(dets)
         n += 1
-        if n % 100 == 0:
+        if n % 100 == 0 and times["total"]:
             print(f"  [{name}] {n} keyframes, {np.mean(times['total']) * 1000:.0f} ms/kf, "
                   f"{len(m.objects)} objects", flush=True)
     m.refine(full=True)

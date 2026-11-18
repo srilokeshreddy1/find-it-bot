@@ -16,6 +16,8 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
+from findit_core.eval.gt_classes import MAIN, STRUCTURE, classify_name
+
 # predicted label -> ground-truth class
 SAME = {"office chair": "chair", "chair": "chair", "elevator": "elevator door"}
 # classes we accept as the same thing for a lenient score
@@ -36,8 +38,20 @@ def box_dist(p, g, z_margin=0.3):
     return float(np.hypot(*d))
 
 
-def evaluate(pred, gt, dist=0.5, lenient=False):
-    gts = [g for g in gt if g.get("kind", "object") == "object"]
+def reclassify(gt):
+    """Ground-truth classes from the asset names with the current rules (not the ones stored at export)."""
+    out = []
+    for g in gt:
+        c = classify_name(g["name"])
+        if c is not None:
+            out.append({**g, "class": c, "kind": "structure" if c in STRUCTURE else "object"})
+    return out
+
+
+def evaluate(pred, gt, dist=0.5, lenient=False, classes=None):
+    gts = [g for g in gt if g.get("kind", "object") == "object" and (classes is None or g["class"] in classes)]
+    if classes is not None:
+        pred = [o for o in pred if SAME.get(o["label"], o["label"]) in classes]
     by_cls = defaultdict(list)
     for i, g in enumerate(gts):
         by_cls[gt_class(g["class"], lenient)].append(i)
@@ -76,12 +90,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pred")
     ap.add_argument("gt")
-    ap.add_argument("--dist", type=float, default=0.5)
+    ap.add_argument("--dist", type=float, default=0.75,
+                    help="metres; centroids of objects seen from one side sit off the box centre")
+    ap.add_argument("--all-classes", action="store_true",
+                    help="also score small things (cups, books, keyboards, bottles) the map can't hold")
     ap.add_argument("--lenient", action="store_true", help="desk and table count as one class")
     a = ap.parse_args()
     pred = json.load(open(a.pred))["objects"]
-    gt = json.load(open(a.gt))["objects"]
-    n_gt, n_pred, tp, dup, fp, confusion, offsets = evaluate(pred, gt, a.dist, a.lenient)
+    gt = reclassify(json.load(open(a.gt))["objects"])
+    classes = None if a.all_classes else MAIN
+    n_gt, n_pred, tp, dup, fp, confusion, offsets = evaluate(pred, gt, a.dist, a.lenient, classes)
+    n_struct = sum(1 for o in pred if o.get("kind") == "structure")
+    print(f"map: {len(pred)} objects ({n_struct} structure, not scored); GT: {len(gt)} assets; "
+          f"match distance {a.dist} m{'; desk = table' if a.lenient else ''}\n")
 
     print(f"{'class':20s} {'GT':>4s} {'map':>4s} {'TP':>4s} {'dup':>4s} {'FP':>4s} {'prec':>6s} {'recall':>6s}")
     T = P = G = 0

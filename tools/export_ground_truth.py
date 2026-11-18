@@ -22,50 +22,14 @@ from pxr import Usd, UsdGeom
 ROBOT_PRIM = "/World/Nova_Carter_ROS"
 OUT = os.path.expanduser("~/find-it-bot/data/gt_objects.json")
 
-# class -> name tokens (names are split at CamelCase / '_' / digits and lower-cased)
-# order matters: the first class whose word appears wins (DeskLamp -> lamp, CoffeeTable -> table)
-CLASSES = {
-    "lamp": {"lamp"},
-    "chair": {"chair", "officechair", "stool"},
-    "sofa": {"sofa", "couch", "armchair", "lounge"},
-    "computer monitor": {"monitor", "screen", "display"},
-    "keyboard": {"keyboard"},
-    "computer tower": {"pc", "cpu", "tower", "computer"},
-    "desk": {"desk", "workstation"},
-    "table": {"table"},
-    "potted plant": {"plant", "plants", "flower", "flowers", "pot", "planter"},
-    "trash can": {"trash", "trashcan", "bin", "garbage", "waste", "wastebasket"},
-    "bookshelf": {"bookshelf", "bookcase", "shelf", "shelves", "shelving"},
-    "cabinet": {"cabinet", "drawer", "drawers", "locker", "cupboard"},
-    "whiteboard": {"whiteboard"},
-    "television": {"tv", "television"},
-    "clock": {"clock"},
-    "coffee machine": {"coffee", "espresso"},
-    "fire extinguisher": {"extinguisher"},
-    "printer": {"printer", "copier"},
-    "sink": {"sink", "washbasin", "basin"},
-    "cup": {"cup", "mug"},
-    "bottle": {"bottle"},
-    "book": {"book", "books"},
-    "elevator door": {"elevator", "lift"},
-    "door": {"door", "doors"},
-}
-STRUCTURE = {"door", "elevator door"}
-
-
-def tokens(name):
-    name = re.sub(r"([a-z])([A-Z])", r"\1 \2", name)
-    return {t.lower() for t in re.split(r"[^A-Za-z]+", name) if t}
+# name -> class rules live in findit_core (shared with the evaluation, which re-applies them)
+import sys
+sys.path.insert(0, os.path.expanduser("~/find-it-bot/findit_core"))
+from findit_core.eval.gt_classes import STRUCTURE, classify_name  # noqa: E402
 
 
 def classify(prim):
-    t = tokens(prim.GetName())
-    if t & {"bookshelf", "bookcase"} or {"book", "shelf"} <= t:   # BookShelf would also say "book"
-        return "bookshelf"
-    for cls, words in CLASSES.items():
-        if t & words:
-            return cls
-    return None
+    return classify_name(prim.GetName())
 
 
 stage = omni.usd.get_context().get_stage()

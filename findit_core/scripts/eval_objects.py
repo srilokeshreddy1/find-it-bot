@@ -15,7 +15,7 @@ import json
 import numpy as np
 
 from findit_core.eval.gt_classes import MAIN
-from findit_core.eval.metrics import evaluate, reclassify
+from findit_core.eval.metrics import evaluate, reclassify, visible_gt
 
 
 def main():
@@ -27,6 +27,8 @@ def main():
     ap.add_argument("--all-classes", action="store_true",
                     help="also score small things (cups, books, keyboards, bottles) the map can't hold")
     ap.add_argument("--lenient", action="store_true", help="desk and table count as one class")
+    ap.add_argument("--keyframes", help="keyframe folder: also report recall over the objects the camera "
+                                        "actually saw (unoccluded, < 6 m, in >= 2 keyframes)")
     a = ap.parse_args()
     pred = json.load(open(a.pred))["objects"]
     gt = reclassify(json.load(open(a.gt))["objects"])
@@ -45,6 +47,24 @@ def main():
         T, P, G = T + tp[c], P + n_pred[c], G + n_gt[c]
     print(f"{'ALL':20s} {G:4d} {P:4d} {T:4d} {sum(dup.values()):4d} {sum(fp.values()):4d} "
           f"{T / max(P, 1):6.2f} {T / max(G, 1):6.2f}")
+    if a.keyframes:
+        import glob
+        import os
+        def frames():
+            for path in sorted(glob.glob(os.path.join(a.keyframes, "kf_[0-9][0-9][0-9][0-9].json"))):
+                meta = json.load(open(path))
+                if meta.get("camera_pose") and meta.get("K") and os.path.exists(path[:-5] + "_depth.npy"):
+                    yield np.load(path[:-5] + "_depth.npy"), np.array(meta["K"]), np.array(meta["camera_pose"])
+        objs = [g for g in gt if g.get("kind", "object") == "object" and (classes is None or g["class"] in classes)]
+        vis = visible_gt(objs, frames())
+        seen_gt = [objs[i] for i in vis]
+        n_gt_v, _, tp_v, _, _, _, _ = evaluate(pred, seen_gt, a.dist, a.lenient, classes)
+        print(f"\nCOVERAGE: the camera saw {len(seen_gt)} of {len(objs)} ground-truth objects "
+              f"({len(seen_gt) / max(len(objs), 1):.0%}); recall over those: "
+              f"{sum(tp_v.values()) / max(len(seen_gt), 1):.2f}")
+        print(f"{'class':20s} {'GT':>4s} {'seen':>5s} {'found':>6s}")
+        for c in sorted(n_gt, key=lambda c: -n_gt[c]):
+            print(f"{c:20s} {n_gt[c]:4d} {n_gt_v[c]:5d} {tp_v[c]:6d}")
     if offsets:
         off = np.median(np.array(offsets), axis=0)
         print(f"\nmedian offset of matches (map - GT box centre): dx={off[0]:+.2f} dy={off[1]:+.2f} m "

@@ -87,3 +87,29 @@ def summary(pred, gt, dist=0.75, lenient=True, classes=MAIN) -> dict:
             "f1": round(2 * prec * rec / max(prec + rec, 1e-9), 3),
             "recall_by_class": {c: round(tp[c] / n_gt[c], 2) for c in n_gt if n_gt[c]},
             "precision_by_class": {c: round(tp[c] / n_pred[c], 2) for c in n_pred if n_pred[c]}}
+
+
+def visible_gt(gt, keyframes, max_depth=6.0, min_frames=2, margin=0.3):
+    """Ground-truth objects whose box centre was in view (inside the image, 0.3-max_depth m away and not
+    hidden behind something nearer) in at least `min_frames` keyframes. keyframes: iterable of
+    (depth (H, W), K, T_map_cam). Returns {gt index: number of keyframes it was seen in}."""
+    centres = np.array([[(a + b) / 2 for a, b in zip(g["bbox_min"], g["bbox_max"])] for g in gt])
+    half = np.array([np.linalg.norm(np.subtract(g["bbox_max"], g["bbox_min"])) / 2 for g in gt])
+    seen = np.zeros(len(gt), dtype=int)
+    for depth, K, T in keyframes:
+        h, w = depth.shape
+        Tinv = np.linalg.inv(T)
+        pc = centres @ Tinv[:3, :3].T + Tinv[:3, 3]
+        z = pc[:, 2]
+        ok = (z > 0.3) & (z < max_depth)
+        u = np.full(len(gt), -1)
+        v = np.full(len(gt), -1)
+        u[ok] = np.round(K[0, 0] * pc[ok, 0] / z[ok] + K[0, 2]).astype(int)
+        v[ok] = np.round(K[1, 1] * pc[ok, 1] / z[ok] + K[1, 2]).astype(int)
+        ok &= (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        idx = np.flatnonzero(ok)
+        d = depth[v[idx], u[idx]]
+        # visible if the first surface along the ray is this object (or behind it), not something nearer
+        vis = ~(np.isfinite(d) & (d > 0) & (d < z[idx] - half[idx] - margin))
+        seen[idx[vis]] += 1
+    return {i: int(n) for i, n in enumerate(seen) if n >= min_frames}

@@ -73,6 +73,10 @@ def main():
     ap.add_argument("--min-score", type=float, default=0.4)
     ap.add_argument("--min-z", type=float, default=0.05)
     ap.add_argument("--max-z", type=float, default=2.5)
+    ap.add_argument("--min-points", type=int, default=15, help="min 5 cm voxels per detection")
+    ap.add_argument("--stride", type=int, default=2, help="use every n-th mask pixel")
+    ap.add_argument("--erode", type=int, default=2, help="mask erosion in pixels")
+    ap.add_argument("--max-depth", type=float, default=6.0)
     ap.add_argument("--merge-clip", type=float, default=0.8)
     ap.add_argument("--merge-overlap", type=float, default=0.25)
     ap.add_argument("--clip-weight", type=float, default=0.0,
@@ -81,6 +85,7 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
     m = ObjectMap(min_views=a.min_views, min_score=a.min_score, min_z=a.min_z, max_z=a.max_z,
+                  min_points=a.min_points, stride=a.stride, erode_px=a.erode, max_depth=a.max_depth,
                   merge_clip=a.merge_clip, merge_overlap=a.merge_overlap)
     if a.clip_weight > 0:
         import open_clip

@@ -1,7 +1,10 @@
-"""Live open-vocabulary perception on keyframes.
+"""Live open-vocabulary perception and 3D object mapping on keyframes.
 
 RGB from the robot's front-left camera -> (keyframe?) -> Grounding DINO + SAM 2 + CLIP
--> /findit/perception/image (overlay for RViz) and /findit/perception/detections (JSON).
+-> /findit/perception/image (overlay for RViz) and /findit/perception/detections (JSON)
+-> (Day 4) masks + depth + camera pose -> findit_core.mapping.ObjectMap
+-> /findit/objects/markers (RViz boxes, labels, points) and /findit/objects (JSON),
+   saved to <objects_dir>/objects.json + objects.npz every few keyframes and on exit.
 
 With -p save_dir:=<folder>, every keyframe is also saved as a matched set:
     kf_0007_rgb.png        camera image (as fed to the pipeline)
@@ -9,7 +12,8 @@ With -p save_dir:=<folder>, every keyframe is also saved as a matched set:
     kf_0007_depth.npy      depth in metres (float32), same size as the RGB
     kf_0007_overlay.png    boxes + labels + scores + SAM 2 masks
     kf_0007_panel.png      the three side by side (for reports)
-    kf_0007.json           detections, pose, timings
+    kf_0007.json           detections, pose, camera pose + intrinsics, timings
+    kf_0007_masks.npz      SAM 2 masks + CLIP features (offline replay of the 3D mapping)
 
 Runs inside .venv-perception (torch, transformers), with ROS sourced:
     source ~/find-it-bot/.venv-perception/bin/activate
@@ -29,16 +33,22 @@ import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
+from visualization_msgs.msg import MarkerArray
 
+from findit_core.mapping import ObjectMap
 from findit_core.perception import KeyframeSelector, PerceptionPipeline, draw_detections
 
+from .object_markers import object_markers, transform_to_matrix
 from .ros_image import depth_to_m, image_to_rgb, rgb_to_image
 
-DEFAULT_PROMPTS = ("forklift, cardboard box, barrel, pallet, shelf, fire extinguisher, "
-                   "trash bin, crate, bucket, ladder, chair, table")
+# Office scene (Days 4-10). Warehouse prompts used on Day 3:
+# "forklift, cardboard box, barrel, pallet, shelf, fire extinguisher, trash bin, crate, bucket, ladder, chair, table"
+DEFAULT_PROMPTS = ("chair, office chair, desk, table, computer monitor, keyboard, sofa, potted plant, "
+                   "trash can, bookshelf, cabinet, whiteboard, television, clock, coffee machine, "
+                   "sink, fire extinguisher, printer, lamp, cup, bottle, book")
 
 
 class PerceptionNode(Node):
@@ -59,6 +69,17 @@ class PerceptionNode(Node):
         self.keyframes = KeyframeSelector(p("min_translation", 0.5).value,
                                           p("min_rotation_deg", 15.0).value,
                                           p("max_interval_s", 10.0).value)
+        # 3D object mapping (Day 4)
+        self.map_objects = p("map_objects", True).value
+        info_topic = p("camera_info_topic", "/front_stereo_camera/left/camera_info").value
+        self.objects_dir = os.path.expanduser(p("objects_dir", "~/find-it-bot/data/objects").value)
+        self.objects = ObjectMap(voxel=p("voxel", 0.05).value,
+                                 max_depth=p("max_depth", 6.0).value,
+                                 min_views=p("min_views", 2).value)
+        self.save_objects_every = p("save_objects_every", 5).value
+        self.cam_info = None
+        if self.map_objects:
+            os.makedirs(self.objects_dir, exist_ok=True)
 
         self.get_logger().info(f"Loading models (prompts: {', '.join(self.prompts)}) ...")
         t = time.perf_counter()
@@ -67,6 +88,9 @@ class PerceptionNode(Node):
 
         self.img_pub = self.create_publisher(Image, "/findit/perception/image", 2)
         self.det_pub = self.create_publisher(String, "/findit/perception/detections", 10)
+        self.marker_pub = self.create_publisher(MarkerArray, "/findit/objects/markers", 2)
+        self.objects_pub = self.create_publisher(String, "/findit/objects", 2)
+        self.create_subscription(CameraInfo, info_topic, lambda m: setattr(self, "cam_info", m), 2)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.latest = None
@@ -127,34 +151,99 @@ class PerceptionNode(Node):
             self.pipe_times.append(self.pipe.timings["total"])
             overlay = draw_detections(rgb, dets)
             self.img_pub.publish(rgb_to_image(overlay, msg.header))
+            h, w = rgb.shape[:2]
+            depth_msg = self._matching_depth(msg)
+            depth = None
+            if depth_msg is not None:
+                import cv2
+                depth = cv2.resize(depth_to_m(depth_msg), (w, h), interpolation=cv2.INTER_NEAREST)
+            K = self._intrinsics(w, h)
+            T_cam = self._camera_pose(msg)
             payload = {
                 "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
                 "frame_id": msg.header.frame_id,
                 "pose": None if pose is None else [round(v, 3) for v in pose],
+                "camera_pose": None if T_cam is None else np.round(T_cam, 5).tolist(),
+                "K": None if K is None else np.round(K, 3).tolist(),
                 "image_scale": self.scale,
                 "timings_ms": {k: round(v * 1000, 1) for k, v in self.pipe.timings.items()},
                 "detections": [d.to_dict() for d in dets],
             }
             self.det_pub.publish(String(data=json.dumps(payload)))
+            map_note = ""
+            if self.map_objects:
+                map_note = self._update_map(dets, depth, K, T_cam, msg.header.stamp)
             if self.save_dir:
-                self._save(rgb, overlay, self._matching_depth(msg), payload)
+                self._save(rgb, overlay, depth, depth_msg, dets, payload)
             self.n_done += 1
             labels = ", ".join(f"{d.label} {d.score:.2f}" for d in dets) or "nothing"
             self.get_logger().info(f"keyframe {self.n_done}: {len(dets)} objects in "
-                                   f"{self.pipe.timings['total'] * 1000:.0f} ms -> {labels}")
+                                   f"{self.pipe.timings['total'] * 1000:.0f} ms -> {labels}{map_note}")
         except Exception as e:  # noqa: BLE001
             self.get_logger().error(f"perception failed: {e!r}")
         finally:
             self.busy.clear()
 
-    def _save(self, rgb, overlay, depth_msg, payload):
+    # ------------------------------------------------------------ 3D mapping
+    def _intrinsics(self, w, h):
+        """Camera matrix scaled from the camera_info size to the processed image size."""
+        info = self.cam_info
+        if info is None or info.width == 0:
+            return None
+        K = np.array(info.k, dtype=np.float64).reshape(3, 3)
+        sx, sy = w / info.width, h / info.height
+        K[0, 0] *= sx
+        K[0, 2] = (K[0, 2] + 0.5) * sx - 0.5
+        K[1, 1] *= sy
+        K[1, 2] = (K[1, 2] + 0.5) * sy - 0.5
+        return K
+
+    def _camera_pose(self, msg):
+        """map <- camera optical frame, at the time the image was taken."""
+        try:
+            t = self.tf_buffer.lookup_transform(self.global_frame, msg.header.frame_id,
+                                                Time.from_msg(msg.header.stamp),
+                                                timeout=Duration(seconds=0.3))
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().warn(f"no camera pose for this keyframe: {e}", throttle_duration_sec=5.0)
+            return None
+        return transform_to_matrix(t.transform)
+
+    def _update_map(self, dets, depth, K, T_cam, stamp):
+        missing = [n for n, v in (("depth", depth), ("camera_info", K), ("camera pose", T_cam)) if v is None]
+        if missing:
+            self.get_logger().warn(f"3D mapping skipped: no {', '.join(missing)}", throttle_duration_sec=5.0)
+            return " | map: skipped"
+        t = time.perf_counter()
+        self.objects.integrate(dets, depth, K, T_cam)
+        ms = (time.perf_counter() - t) * 1000
+        stable = self.objects.stable_objects()
+        self.marker_pub.publish(object_markers(stable, self.global_frame, stamp))
+        self.objects_pub.publish(String(data=json.dumps(self.objects.to_json())))
+        if self.save_objects_every and self.objects.n_frames % self.save_objects_every == 0:
+            self.save_objects()
+        return f" | map: {len(stable)} stable / {len(self.objects.objects)} objects ({ms:.0f} ms)"
+
+    def save_objects(self):
+        if not self.map_objects or self.objects.n_frames == 0:
+            return
+        prefix = os.path.join(self.objects_dir, "objects")
+        self.objects.save(prefix)
+        self.objects.save(prefix + "_all", stable_only=False)
+
+    def _save(self, rgb, overlay, depth, depth_msg, dets, payload):
         import cv2
         from PIL import Image as PILImage
 
         h, w = rgb.shape[:2]
         base = os.path.join(self.save_dir, f"kf_{self.n_done:04d}")
-        if depth_msg is not None:
-            depth = cv2.resize(depth_to_m(depth_msg), (w, h), interpolation=cv2.INTER_NEAREST)
+        if dets:
+            np.savez_compressed(base + "_masks.npz",
+                                masks=np.stack([d.mask for d in dets]),
+                                clip=np.stack([d.clip for d in dets]) if dets[0].clip is not None else np.zeros(0),
+                                labels=np.array([d.label for d in dets]),
+                                scores=np.array([d.score for d in dets]))
+        if depth is not None:
             np.save(base + "_depth.npy", depth.astype(np.float32))
             valid = np.isfinite(depth) & (depth > 0)
             d8 = (255 * (1 - np.clip(np.nan_to_num(depth) / self.depth_max_vis, 0, 1))).astype(np.uint8)
@@ -204,7 +293,11 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        node.worker.shutdown(wait=False)
+        node.worker.shutdown(wait=True)
+        node.save_objects()
+        if node.map_objects and node.objects.n_frames:
+            node.get_logger().info(f"saved {len(node.objects.stable_objects())} stable objects to "
+                                   f"{node.objects_dir}/objects.json")
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

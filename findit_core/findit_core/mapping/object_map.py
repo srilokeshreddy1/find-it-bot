@@ -1,0 +1,218 @@
+"""Incremental 3D object map: per-keyframe detections -> stable, de-duplicated 3D objects.
+
+For every detection on a keyframe:
+  1. back-project the (eroded) SAM 2 mask with depth into the map frame
+  2. voxel-downsample (5 cm) and keep the largest connected blob (drops background bleed)
+  3. associate with an existing object: 3D overlap (voxels touching) AND
+     (same label OR CLIP similarity above a threshold); otherwise start a new object
+  4. merge: union of points (re-voxelised), view-weighted mean CLIP feature, score-weighted label votes
+Every few keyframes all objects are compared again (two partial views of one object can
+only be seen to overlap once both have grown) and denoised (small blobs dropped).
+Only objects seen in >= min_views keyframes are reported as stable.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import geometry as g
+
+
+@dataclass
+class MapObject:
+    id: int
+    points: np.ndarray                      # (N, 3) map-frame points, one per 5 cm voxel
+    clip: np.ndarray | None                 # L2-normalised fused CLIP feature
+    label_votes: dict = field(default_factory=dict)
+    n_views: int = 1
+    n_detections: int = 1
+    first_seen: int = 0                     # keyframe index
+    last_seen: int = 0
+    best_score: float = 0.0
+
+    @property
+    def label(self) -> str:
+        return max(self.label_votes, key=self.label_votes.get)
+
+    @property
+    def confidence(self) -> float:
+        """Share of the label votes that went to the winning label."""
+        total = sum(self.label_votes.values())
+        return self.label_votes[self.label] / total if total else 0.0
+
+    @property
+    def centroid(self) -> np.ndarray:
+        return self.points.mean(axis=0)
+
+    @property
+    def bbox(self) -> tuple[np.ndarray, np.ndarray]:
+        return self.points.min(axis=0), self.points.max(axis=0)
+
+    def to_dict(self) -> dict:
+        lo, hi = self.bbox
+        return {
+            "id": self.id, "label": self.label, "confidence": round(self.confidence, 3),
+            "label_votes": {k: round(v, 3) for k, v in sorted(self.label_votes.items(), key=lambda kv: -kv[1])},
+            "centroid": [round(float(v), 3) for v in self.centroid],
+            "bbox_min": [round(float(v), 3) for v in lo], "bbox_max": [round(float(v), 3) for v in hi],
+            "n_points": int(len(self.points)), "n_views": self.n_views, "n_detections": self.n_detections,
+            "first_seen": self.first_seen, "last_seen": self.last_seen, "best_score": round(self.best_score, 3),
+        }
+
+
+class ObjectMap:
+    def __init__(self, voxel: float = 0.05, cluster_voxel: float = 0.1, stride: int = 2, erode_px: int = 2,
+                 min_depth: float = 0.2, max_depth: float = 6.0, min_points: int = 15,
+                 max_extent: float = 4.0, merge_overlap: float = 0.25, merge_clip: float = 0.8,
+                 min_views: int = 2, refine_every: int = 5):
+        self.voxel, self.stride, self.erode_px = voxel, stride, erode_px
+        # connectivity grid for blob clustering: coarser than `voxel`, because far away the
+        # sampled pixels are further apart than 5 cm and an object would fall apart
+        self.cluster_voxel = cluster_voxel
+        self.min_depth, self.max_depth, self.min_points = min_depth, max_depth, min_points
+        self.max_extent = max_extent            # metres: bigger blobs are floor/wall false positives
+        self.merge_overlap, self.merge_clip = merge_overlap, merge_clip
+        self.min_views, self.refine_every = min_views, refine_every
+        self.objects: dict[int, MapObject] = {}
+        self._next_id = 0
+        self.n_frames = 0
+        self.stats = {"detections": 0, "too_few_points": 0, "too_big": 0, "new": 0, "merged": 0,
+                      "refine_merges": 0}
+
+    # ------------------------------------------------------------------ public
+    def integrate(self, detections, depth: np.ndarray, K: np.ndarray, T_world_cam: np.ndarray) -> list[int]:
+        """Add one keyframe. `detections` need .label, .score, .mask (H, W) and .clip;
+        `depth` must have the same (H, W) as the masks and `K` must match that size."""
+        frame = self.n_frames
+        self.n_frames += 1
+        touched = []
+        for det in detections:
+            self.stats["detections"] += 1
+            if det.mask is None:
+                continue
+            pts = g.backproject(depth, det.mask, K, T_world_cam, self.stride, self.erode_px,
+                                self.min_depth, self.max_depth)
+            pts = g.largest_cluster(g.voxel_downsample(pts, self.voxel), self.cluster_voxel)
+            if len(pts) < self.min_points:
+                self.stats["too_few_points"] += 1
+                continue
+            if np.max(pts.max(axis=0) - pts.min(axis=0)) > self.max_extent:
+                self.stats["too_big"] += 1
+                continue
+            obj = self._match(pts, det.label, det.clip)
+            if obj is None:
+                obj = self._new(pts, det, frame)
+                self.stats["new"] += 1
+            else:
+                self._absorb(obj, pts, det, frame)
+                self.stats["merged"] += 1
+            touched.append(obj.id)
+        if self.refine_every and self.n_frames % self.refine_every == 0:
+            self.refine()
+        return touched
+
+    def refine(self) -> None:
+        """Merge objects that now overlap, then drop small detached blobs from every object."""
+        merged = True
+        while merged:
+            merged = False
+            objs = sorted(self.objects.values(), key=lambda o: -len(o.points))
+            for i, a in enumerate(objs):
+                for b in objs[i + 1:]:
+                    if self._similar(a, b.points, b.label, b.clip):
+                        self._fuse(a, b)
+                        del self.objects[b.id]
+                        self.stats["refine_merges"] += 1
+                        merged = True
+                        break
+                if merged:
+                    break
+        for o in self.objects.values():
+            o.points = g.denoise(o.points, self.cluster_voxel)
+
+    def stable_objects(self) -> list[MapObject]:
+        return [o for o in self.objects.values() if o.n_views >= self.min_views]
+
+    def to_json(self, stable_only: bool = True) -> dict:
+        objs = self.stable_objects() if stable_only else list(self.objects.values())
+        return {"frames": self.n_frames, "voxel": self.voxel, "min_views": self.min_views,
+                "n_objects_total": len(self.objects), "stats": dict(self.stats),
+                "objects": [o.to_dict() for o in sorted(objs, key=lambda o: o.id)]}
+
+    def save(self, path_prefix: str, stable_only: bool = True) -> None:
+        """Writes <prefix>.json (summary) and <prefix>.npz (points and CLIP features per object)."""
+        with open(path_prefix + ".json", "w") as f:
+            json.dump(self.to_json(stable_only), f, indent=1)
+        objs = self.stable_objects() if stable_only else list(self.objects.values())
+        arrays = {}
+        for o in objs:
+            arrays[f"points_{o.id}"] = o.points.astype(np.float32)
+            if o.clip is not None:
+                arrays[f"clip_{o.id}"] = o.clip.astype(np.float32)
+        np.savez_compressed(path_prefix + ".npz", **arrays)
+
+    # ----------------------------------------------------------------- helpers
+    def _compare(self, obj: MapObject, pts: np.ndarray, label: str, clip) -> float | None:
+        """Association score (overlap + CLIP similarity), or None if they shouldn't merge."""
+        lo, hi = obj.bbox
+        plo, phi = pts.min(axis=0), pts.max(axis=0)
+        if np.any(plo > hi + self.voxel) or np.any(phi < lo - self.voxel):
+            return None                                    # bounding boxes don't even touch
+        sem = float(np.dot(clip, obj.clip)) if clip is not None and obj.clip is not None else 0.0
+        if label != obj.label and sem < self.merge_clip:
+            return None                                    # different meaning: never merge
+        geom = g.near_fraction(pts, obj.points, self.voxel)
+        if geom < self.merge_overlap:
+            geom = max(geom, g.near_fraction(obj.points, pts, self.voxel))
+        if geom < self.merge_overlap:
+            return None
+        return geom + sem
+
+    def _similar(self, obj: MapObject, pts: np.ndarray, label: str, clip) -> bool:
+        return self._compare(obj, pts, label, clip) is not None
+
+    def _match(self, pts, label, clip) -> MapObject | None:
+        best, best_score = None, -np.inf
+        for o in self.objects.values():
+            score = self._compare(o, pts, label, clip)
+            if score is not None and score > best_score:
+                best, best_score = o, score
+        return best
+
+    def _new(self, pts, det, frame) -> MapObject:
+        o = MapObject(self._next_id, pts, None if det.clip is None else np.asarray(det.clip, dtype=np.float64),
+                      {det.label: float(det.score)}, first_seen=frame, last_seen=frame, best_score=float(det.score))
+        self.objects[o.id] = o
+        self._next_id += 1
+        return o
+
+    def _absorb(self, o: MapObject, pts, det, frame) -> None:
+        o.points = g.voxel_downsample(np.concatenate([o.points, pts]), self.voxel)
+        if det.clip is not None:
+            c = np.asarray(det.clip, dtype=np.float64)
+            o.clip = c if o.clip is None else _normalise(o.clip * o.n_detections + c)
+        o.label_votes[det.label] = o.label_votes.get(det.label, 0.0) + float(det.score)
+        o.n_detections += 1
+        if frame != o.last_seen:
+            o.n_views += 1
+        o.last_seen = max(o.last_seen, frame)
+        o.best_score = max(o.best_score, float(det.score))
+
+    def _fuse(self, a: MapObject, b: MapObject) -> None:
+        a.points = g.voxel_downsample(np.concatenate([a.points, b.points]), self.voxel)
+        if b.clip is not None:
+            a.clip = b.clip if a.clip is None else _normalise(a.clip * a.n_detections + b.clip * b.n_detections)
+        for k, v in b.label_votes.items():
+            a.label_votes[k] = a.label_votes.get(k, 0.0) + v
+        a.n_detections += b.n_detections
+        a.n_views += b.n_views          # upper bound (they may share keyframes); fine for the min_views gate
+        a.first_seen, a.last_seen = min(a.first_seen, b.first_seen), max(a.last_seen, b.last_seen)
+        a.best_score = max(a.best_score, b.best_score)
+
+
+def _normalise(v: np.ndarray) -> np.ndarray:
+    n = np.linalg.norm(v)
+    return v / n if n > 0 else v

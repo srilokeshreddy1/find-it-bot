@@ -11,7 +11,9 @@ from .gt_classes import MAIN, STRUCTURE, classify_name, modular_family
 # predicted label -> ground-truth class
 SAME = {"office chair": "chair", "chair": "chair", "elevator": "elevator door"}
 # classes we accept as the same thing for a lenient score
-LENIENT = {"desk": "desk/table", "table": "desk/table"}
+LENIENT = {"desk": "desk/table", "table": "desk/table",
+           # YOLO-World learnt one "Monitor/TV" class (Objects365) and can't tell them apart
+           "computer monitor": "screen", "television": "screen"}
 
 
 def gt_class(label: str, lenient: bool) -> str:

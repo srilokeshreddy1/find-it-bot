@@ -54,6 +54,11 @@ class FrontierExplorer(Node):
         # a failed goal blacklists this whole area: frontier goal points shift as
         # the map grows, so a small radius makes the robot retry the same spot
         self.blacklist_radius_m = p("blacklist_radius_m", 2.0).value
+        # when only blacklisted frontiers are left, forget the blacklist and try them again this many times:
+        # the map (and so Nav2's plan) has usually changed since they failed, e.g. a corridor that looked
+        # blocked from far away is open once the area next to it is mapped
+        self.retry_rounds = p("retry_rounds", 1).value
+        self.n_failed = 0
 
         map_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -122,6 +127,14 @@ class FrontierExplorer(Node):
         if target is None:
             self.empty_cycles += 1
             if self.empty_cycles >= self.empty_cycles_to_finish:
+                if frontiers and self.blacklist and self.retry_rounds > 0:
+                    self.retry_rounds -= 1
+                    self.get_logger().info(
+                        f"Only blacklisted frontiers left ({len(frontiers)}): clearing {len(self.blacklist)} "
+                        f"blacklisted areas and retrying them once (the map has grown since they failed)")
+                    self.blacklist = []
+                    self.empty_cycles = 0
+                    return
                 self._finish()
             return
         self.empty_cycles = 0
@@ -137,7 +150,7 @@ class FrontierExplorer(Node):
             self._cancel()
         elif timed_out:
             self.get_logger().warn("Goal timed out, blacklisting it")
-            self.blacklist.append(self.goal_xy)
+            self._fail()
             self._cancel()
 
     def _goal_still_frontier(self, frontiers):
@@ -184,7 +197,7 @@ class FrontierExplorer(Node):
             return
         if not handle.accepted:
             self.get_logger().warn("Goal rejected by Nav2, blacklisting it")
-            self.blacklist.append(self.goal_xy)
+            self._fail()
             self.goal_handle = None
             return
         self.goal_handle = handle
@@ -200,8 +213,12 @@ class FrontierExplorer(Node):
             pass
         else:
             self.get_logger().warn(f"Navigation failed (status {status}), blacklisting goal")
-            self.blacklist.append(self.goal_xy)
+            self._fail()
         self.goal_handle = None
+
+    def _fail(self):
+        self.blacklist.append(self.goal_xy)
+        self.n_failed += 1
 
     def _cancel(self):
         self.cancelled_by_us = True
@@ -214,7 +231,7 @@ class FrontierExplorer(Node):
         mins = (time.monotonic() - self.start_time) / 60
         known = np.count_nonzero(self.grid >= 0) * self.info.resolution ** 2
         remaining = find_frontiers(self.grid, self.info, self.min_frontier_size, self.clearance_m)
-        summary = (f"{self.goals_sent} goals ({len(self.blacklist)} failed) in {mins:.1f} min "
+        summary = (f"{self.goals_sent} goals ({self.n_failed} failed) in {mins:.1f} min "
                    f"(wall clock), {known:.0f} m^2 mapped")
         if remaining:
             self.get_logger().warn(

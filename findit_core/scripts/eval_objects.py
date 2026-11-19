@@ -28,7 +28,7 @@ def main():
                     help="don't join touching ground-truth pieces of one piece of furniture")
     ap.add_argument("--all-classes", action="store_true",
                     help="also score small things (cups, books, keyboards, bottles) the map can't hold")
-    ap.add_argument("--lenient", action="store_true", help="desk and table count as one class")
+    ap.add_argument("--lenient", action="store_true", help="desk = table and monitor = television (one class each)")
     ap.add_argument("--keyframes", help="keyframe folder: also report recall over the objects the camera "
                                         "actually saw (unoccluded, < 6 m, in >= 2 keyframes)")
     a = ap.parse_args()
@@ -42,7 +42,7 @@ def main():
     n_struct = sum(1 for o in pred if o.get("kind") == "structure")
     print(f"map: {len(pred)} objects ({n_struct} structure, not scored); GT: {len(gt)} objects "
           f"({n_raw} assets{'' if a.keep_pieces else ', touching pieces joined'}); "
-          f"match distance {a.dist} m{'; desk = table' if a.lenient else ''}\n")
+          f"match distance {a.dist} m{'; desk = table, monitor = TV' if a.lenient else ''}\n")
 
     print(f"{'class':20s} {'GT':>4s} {'map':>4s} {'TP':>4s} {'dup':>4s} {'FP':>4s} {'prec':>6s} {'recall':>6s}")
     T = P = G = 0

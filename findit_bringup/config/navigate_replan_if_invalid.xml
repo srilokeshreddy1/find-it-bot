@@ -1,0 +1,62 @@
+<!--
+  Find-It Bot behaviour tree for NavigateToPose (Nav2 Jazzy, BehaviorTree.CPP v4).
+
+  Differences from Nav2's default (navigate_to_pose_w_replanning_and_recovery.xml):
+  1. No flip-flopping paths. The default replans every second, and NavFn often finds two routes of
+     almost equal cost (left / right of an obstacle, or through still-unknown space). The robot then
+     turns towards one, the plan flips to the other, it turns back ... until the goal times out.
+     Here the current path is KEPT while it is still valid; a new one is planned only if
+       - there is no path yet / the path became blocked (IsPathValid fails),
+       - the goal changed (GlobalUpdatedGoal), or
+       - the path is older than 10 s (PathExpiringTimer), so the plan still improves as the map grows.
+     (Same idea as Nav2's navigate_w_replanning_only_if_path_becomes_invalid.xml.)
+  2. Getting out of tight spaces. Nova Carter's body sticks out 0.6 m behind the wheels, so in a
+     small room it often cannot turn on the spot. Recovery now BACKS UP first (0.5 m), then clears the
+     costmaps, spins, waits (the default order was clear, spin, wait, back up 0.3 m).
+-->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="6" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="2.0">
+          <RecoveryNode number_of_retries="1" name="ComputePathToPose">
+            <Fallback name="KeepPathWhileValid">
+              <ReactiveSequence name="PathStillGood">
+                <Inverter>
+                  <PathExpiringTimer seconds="10" path="{path}"/>
+                </Inverter>
+                <Inverter>
+                  <GlobalUpdatedGoal/>
+                </Inverter>
+                <IsPathValid path="{path}"/>
+              </ReactiveSequence>
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"
+                                 error_code_id="{compute_path_error_code}"/>
+            </Fallback>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Context"
+                                service_name="global_costmap/clear_entirely_global_costmap"/>
+          </RecoveryNode>
+        </RateController>
+        <RecoveryNode number_of_retries="1" name="FollowPath">
+          <FollowPath path="{path}" controller_id="FollowPath" error_code_id="{follow_path_error_code}"/>
+          <ClearEntireCostmap name="ClearLocalCostmap-Context"
+                              service_name="local_costmap/clear_entirely_local_costmap"/>
+        </RecoveryNode>
+      </PipelineSequence>
+      <ReactiveFallback name="RecoveryFallback">
+        <GoalUpdated/>
+        <RoundRobin name="RecoveryActions">
+          <BackUp backup_dist="0.5" backup_speed="0.15" error_code_id="{backup_error_code}"/>
+          <Sequence name="ClearingActions">
+            <ClearEntireCostmap name="ClearLocalCostmap-Subtree"
+                                service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree"
+                                service_name="global_costmap/clear_entirely_global_costmap"/>
+          </Sequence>
+          <Spin spin_dist="1.57" error_code_id="{spin_error_code}"/>
+          <Wait wait_duration="3.0"/>
+        </RoundRobin>
+      </ReactiveFallback>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

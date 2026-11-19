@@ -44,7 +44,9 @@ class FrontierExplorer(Node):
         self.global_frame = p("global_frame", "map").value
         self.robot_frame = p("robot_frame", "base_link").value
         self.min_frontier_size = p("min_frontier_size", 20).value       # cells (20 = 1 m at 5 cm)
-        self.clearance_m = p("clearance_m", 0.3).value
+        # goals at least this far from obstacles: Nova Carter's body reaches 0.6 m behind the wheels,
+        # so goals hugging a wall (0.3 m) led into spots where it couldn't turn round and get out
+        self.clearance_m = p("clearance_m", 0.45).value
         # goal timeout in ROS (sim) time, scaled with distance: a fixed wall-clock
         # timeout killed every goal > ~20 m away (0.5 m/s at ~0.7x real time)
         self.goal_timeout_s = p("goal_timeout_s", 40.0).value          # base, sim seconds

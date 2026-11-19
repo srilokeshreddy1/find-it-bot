@@ -149,3 +149,14 @@ def visible_gt(gt, keyframes, max_depth=6.0, min_frames=2, margin=0.3):
         vis = ~(np.isfinite(d) & (d > 0) & (d < z[idx] - half[idx] - margin))
         seen[idx[vis]] += 1
     return {i: int(n) for i, n in enumerate(seen) if n >= min_frames}
+
+
+def door_recall(pred, gt, dist=0.75):
+    """Share of ground-truth doors / lift doors that have a mapped structure object (door or elevator
+    door) within `dist` metres. Doors matter for splitting the map into rooms (Day 5)."""
+    doors = [g for g in gt if g["class"] in ("door", "elevator door")]
+    cand = [np.array(o["centroid"]) for o in pred if o.get("label") in ("door", "elevator door")]
+    if not doors:
+        return float("nan")
+    hit = sum(1 for g in doors if any(box_dist(c, g, z_margin=1.0) <= dist for c in cand))
+    return round(hit / len(doors), 3)

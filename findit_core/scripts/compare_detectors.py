@@ -23,16 +23,24 @@ import time
 import numpy as np
 from PIL import Image
 
-from findit_core.eval.metrics import merge_fragments, reclassify, summary
+from findit_core.eval.metrics import door_recall, merge_fragments, reclassify, summary
 from findit_core.mapping import ObjectMap
 from findit_core.perception.prompts import OFFICE_PROMPTS
 
-# name -> (detector_id, detection threshold). Thresholds are each model's usual operating point.
+# name -> (detector_id, detection threshold, extra PerceptionPipeline arguments).
+# Thresholds are each model's usual operating point.
+YOLO, DINO = "yoloworld:yolov8x-worldv2.pt", "IDEA-Research/grounding-dino-tiny"
 DETECTORS = {
-    "gdino-tiny": ("IDEA-Research/grounding-dino-tiny", 0.30),
-    "gdino-base": ("IDEA-Research/grounding-dino-base", 0.30),
-    "owlv2": ("owlv2:google/owlv2-base-patch16-ensemble", 0.10),
-    "yoloworld": ("yoloworld:yolov8x-worldv2.pt", 0.10),
+    "gdino-tiny": (DINO, 0.30, {}),
+    "gdino-base": ("IDEA-Research/grounding-dino-base", 0.30, {}),
+    "owlv2": ("owlv2:google/owlv2-base-patch16-ensemble", 0.10, {}),
+    "yoloworld": (YOLO, 0.10, {}),
+    # YOLO-World for objects, Grounding DINO only for doors / lifts / walls, on every 3rd keyframe
+    "yolo+dino-split": (YOLO, 0.10, {"second_detector_id": DINO, "second_threshold": 0.30,
+                                     "ensemble": "split", "second_every": 3}),
+    # both look for everything on every keyframe; overlapping boxes merged by NMS
+    "yolo+dino-union": (YOLO, 0.10, {"second_detector_id": DINO, "second_threshold": 0.30,
+                                     "ensemble": "union", "second_every": 1}),
 }
 WARMUP = 3                                                 # keyframes left out of the timings
 SCORE_GATES = [0.0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6]
@@ -56,14 +64,14 @@ def run_detector(name, args, gt):
 
     from findit_core.perception import PerceptionPipeline
 
-    det_id, thr = DETECTORS[name]
+    det_id, thr, extra = DETECTORS[name]
     out_dir = os.path.join(args.out, name)
     os.makedirs(out_dir, exist_ok=True)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
     t = time.perf_counter()
-    pipe = PerceptionPipeline(detector_id=det_id, box_threshold=thr)
+    pipe = PerceptionPipeline(detector_id=det_id, box_threshold=thr, **extra)
     load_s = time.perf_counter() - t
 
     m = ObjectMap(min_views=3, min_score=0.0)              # score gate applied below (swept)
@@ -94,6 +102,8 @@ def run_detector(name, args, gt):
         pred = [o for o in all_objs if o["n_views"] >= 3 and o["best_score"] >= gate and o["kind"] == "object"]
         sweep.append({"min_score": gate, **summary(pred, gt)})
     best = max(sweep, key=lambda r: r["f1"])
+    structure = [o for o in all_objs if o["n_views"] >= 3 and o["kind"] == "structure"]
+    doors = door_recall(structure, gt)
     at_default = next(r for r in sweep if r["min_score"] == 0.4)
     res = {
         "detector": name, "detector_id": det_id, "threshold": thr, "keyframes": n,
@@ -101,6 +111,7 @@ def run_detector(name, args, gt):
         "ms": {k: round(float(np.mean(v)) * 1000, 1) for k, v in times.items() if v},
         "hz": round(1 / max(np.mean(times["total"]), 1e-9), 2), "peak_gpu_gib": round(peak, 2),
         "best": best, "at_0.4": at_default, "sweep": sweep,
+        "structure_objects": len(structure), "door_recall": doors,
     }
     json.dump(res, open(os.path.join(out_dir, "result.json"), "w"), indent=1)
     del pipe, m
@@ -110,13 +121,14 @@ def run_detector(name, args, gt):
 
 def table(results):
     lines = ["| Detector | ms / keyframe (detect) | Hz | Peak GPU | Dets / kf | Best gate | Objects | "
-             "Precision | Recall | F1 | F1 @ 0.4 |",
-             "|---|---|---|---|---|---|---|---|---|---|---|"]
+             "Precision | Recall | F1 | F1 @ 0.4 | Structure | Door recall |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in results:
         b, d = r["best"], r["at_0.4"]
         lines.append(f"| {r['detector']} | {r['ms']['total']:.0f} ({r['ms']['detect']:.0f}) | {r['hz']:.1f} | "
                      f"{r['peak_gpu_gib']:.2f} GiB | {r['detections_per_kf']} | {b['min_score']} | {b['n_map']} | "
-                     f"{b['precision']:.2f} | {b['recall']:.2f} | **{b['f1']:.2f}** | {d['f1']:.2f} |")
+                     f"{b['precision']:.2f} | {b['recall']:.2f} | **{b['f1']:.2f}** | {d['f1']:.2f} | "
+                     f"{r.get('structure_objects', 0)} | {r.get('door_recall', float('nan')):.2f} |")
     classes = sorted({c for r in results for c in r["best"]["recall_by_class"]},
                      key=lambda c: -max(r["best"]["recall_by_class"].get(c, 0) for r in results))
     lines += ["", "Recall per class at each detector's best gate:", "",

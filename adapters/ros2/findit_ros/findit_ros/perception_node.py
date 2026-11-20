@@ -70,7 +70,7 @@ class _Camera:
         self.name, self.scale = name, scale
         self.latest = None
         self.info = None
-        self.depth_buf = deque(maxlen=10)
+        self.depth_buf = deque(maxlen=30)   # ~1 s at 30 Hz
         self.n_done = 0
 
 
@@ -175,15 +175,28 @@ class PerceptionNode(Node):
         if not self.every_frame and not self.keyframes.check(*pose, now):
             return
         self.busy.set()
-        jobs = [(c, c.latest) for c in self.cams if c.latest is not None]
+        # Pick each camera's depth NOW. The second camera is processed ~0.5 s later (after the first
+        # camera's detector, map update and save), by which time its depth buffer has moved past the
+        # RGB stamp. That bug left the mast camera with no depth in run 5.
+        jobs = [(c, c.latest, self._matching_depth(c, c.latest)) for c in self.cams if c.latest is not None]
         self.worker.submit(self._process_all, jobs, pose)
 
     def _process_all(self, jobs, pose):
         try:
-            for cam, msg in jobs:
-                self._process(cam, msg, pose)
+            for cam, msg, depth_msg in jobs:
+                self._process(cam, msg, depth_msg, pose)
         finally:
             self.busy.clear()
+
+    def _report_depth_gap(self, cam, msg):
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        stamps = [d.header.stamp.sec + d.header.stamp.nanosec * 1e-9 for d in list(cam.depth_buf)]
+        if not stamps:
+            why = f"no depth received on {CAMERAS[cam.name][1]}"
+        else:
+            why = (f"closest depth is {min(abs(s - t) for s in stamps) * 1000:.0f} ms from the RGB "
+                   f"({len(stamps)} buffered, {min(stamps) - t:+.2f} to {max(stamps) - t:+.2f} s)")
+        self.get_logger().warn(f"[{cam.name}] no matching depth: {why}", throttle_duration_sec=5.0)
 
     @staticmethod
     def _matching_depth(cam, msg):
@@ -196,7 +209,7 @@ class PerceptionNode(Node):
                 best, best_dt = d, dt
         return best
 
-    def _process(self, cam, msg, pose):
+    def _process(self, cam, msg, depth_msg, pose):
         try:
             from PIL import Image as PILImage
             rgb = image_to_rgb(msg)
@@ -211,9 +224,10 @@ class PerceptionNode(Node):
             if cam is self.cams[0]:
                 self.img_pub.publish(out)                       # RViz "Perception" panel: first camera
             h, w = rgb.shape[:2]
-            depth_msg = self._matching_depth(cam, msg)
             depth = None
-            if depth_msg is not None:
+            if depth_msg is None:
+                self._report_depth_gap(cam, msg)
+            else:
                 import cv2
                 depth = cv2.resize(depth_to_m(depth_msg), (w, h), interpolation=cv2.INTER_NEAREST)
             K = self._intrinsics(cam, w, h)

@@ -1,6 +1,12 @@
-"""Live open-vocabulary perception and 3D object mapping on keyframes.
+"""Live open-vocabulary perception and 3D object mapping on keyframes, from one or more cameras.
 
-RGB from the robot's front-left camera -> (keyframe?) -> Grounding DINO + SAM 2 + CLIP
+Cameras (-p cameras:="front,mast"; table CAMERAS below):
+    front  front Hawk, left eye: low (0.35 m), 1920x1200 -> processed at 960x600
+    mast   virtual mast camera (tools/add_mast_camera.py): 1.3 m, tilted 20 deg down, 960x600
+On every keyframe (robot moved 0.5 m / turned 15 deg / 10 s), each camera's latest image goes through
+the detector -> SAM 2 -> CLIP and into ONE shared 3D object map.
+
+RGB -> (keyframe?) -> detector + SAM 2 + CLIP
 -> /findit/perception/image (overlay for RViz) and /findit/perception/detections (JSON)
 -> (Day 4) masks + depth + camera pose -> findit_core.mapping.ObjectMap
 -> /findit/objects/markers (RViz boxes, labels, points) and /findit/objects (JSON),
@@ -12,7 +18,7 @@ With -p save_dir:=<folder>, every keyframe is also saved as a matched set:
     kf_0007_depth.npy      depth in metres (float32), same size as the RGB
     kf_0007_overlay.png    boxes + labels + scores + SAM 2 masks
     kf_0007_panel.png      the three side by side (for reports)
-    kf_0007.json           detections, pose, camera pose + intrinsics, timings
+    kf_0007.json           camera name, detections, pose, camera pose + intrinsics, timings
     kf_0007_masks.npz      SAM 2 masks + CLIP features (offline replay of the 3D mapping)
 
 Runs inside .venv-perception (torch, transformers), with ROS sourced:
@@ -49,28 +55,46 @@ from .ros_image import depth_to_m, image_to_rgb, rgb_to_image
 # Warehouse (Day 3): findit_core.perception.prompts.WAREHOUSE_PROMPTS
 DEFAULT_PROMPTS = ", ".join(OFFICE_PROMPTS)
 
+# name -> (rgb topic, depth topic, camera_info topic, scale applied before perception)
+CAMERAS = {
+    "front": ("/front_stereo_camera/left/image_raw", "/front_stereo_camera/left/depth",
+              "/front_stereo_camera/left/camera_info", 0.5),          # 1920x1200 -> 960x600
+    "mast": ("/mast_camera/image_raw", "/mast_camera/depth", "/mast_camera/camera_info", 1.0),  # 960x600
+}
+
+
+class _Camera:
+    """Latest image, recent depth images and intrinsics of one camera."""
+
+    def __init__(self, name, scale):
+        self.name, self.scale = name, scale
+        self.latest = None
+        self.info = None
+        self.depth_buf = deque(maxlen=10)
+        self.n_done = 0
+
 
 class PerceptionNode(Node):
     def __init__(self):
         super().__init__("findit_perception")
         p = self.declare_parameter
         self.prompts = [s.strip() for s in p("prompts", DEFAULT_PROMPTS).value.split(",") if s.strip()]
-        rgb_topic = p("rgb_topic", "/front_stereo_camera/left/image_raw").value
-        depth_topic = p("depth_topic", "/front_stereo_camera/left/depth").value
+        cam_names = [c.strip() for c in p("cameras", "front").value.split(",") if c.strip()]
+        unknown = [c for c in cam_names if c not in CAMERAS]
+        if unknown:
+            raise ValueError(f"unknown cameras {unknown}; known: {list(CAMERAS)}")
         self.save_dir = os.path.expanduser(p("save_dir", "").value)
         self.depth_max_vis = p("depth_max_vis", 8.0).value      # metres mapped to the end of the colour scale
         if self.save_dir:
             os.makedirs(self.save_dir, exist_ok=True)
         self.global_frame = p("global_frame", "map").value
         self.robot_frame = p("robot_frame", "base_link").value
-        self.scale = p("image_scale", 0.5).value               # 1920x1200 -> 960x600
         self.every_frame = p("every_frame", False).value       # True: ignore keyframe logic (benchmark)
         self.keyframes = KeyframeSelector(p("min_translation", 0.5).value,
                                           p("min_rotation_deg", 15.0).value,
                                           p("max_interval_s", 10.0).value)
         # 3D object mapping (Day 4)
         self.map_objects = p("map_objects", True).value
-        info_topic = p("camera_info_topic", "/front_stereo_camera/left/camera_info").value
         self.objects_dir = os.path.expanduser(p("objects_dir", "~/find-it-bot/data/objects").value)
         self.objects = ObjectMap(voxel=p("voxel", 0.05).value,
                                  max_depth=p("max_depth", 6.0).value,
@@ -79,7 +103,6 @@ class PerceptionNode(Node):
                                  min_z=p("min_z", 0.05).value, max_z=p("max_z", 2.5).value)
         self.save_objects_every = p("save_objects_every", 5).value
         self.clip_weight = p("clip_weight", 0.0).value          # CLIP second opinion on labels: off, it did not help (Day 4 eval)
-        self.cam_info = None
         if self.map_objects:
             os.makedirs(self.objects_dir, exist_ok=True)
 
@@ -109,15 +132,20 @@ class PerceptionNode(Node):
         self.det_pub = self.create_publisher(String, "/findit/perception/detections", 10)
         self.marker_pub = self.create_publisher(MarkerArray, "/findit/objects/markers", 2)
         self.objects_pub = self.create_publisher(String, "/findit/objects", 2)
-        self.create_subscription(CameraInfo, info_topic, lambda m: setattr(self, "cam_info", m), 2)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.latest = None
-        self.create_subscription(Image, rgb_topic, lambda m: setattr(self, "latest", m), 2)
-        self.depth_buf = deque(maxlen=10)                       # recent depth images, matched by stamp
-        # (lambda, not depth_buf.append: rclpy inspects the callback signature and
-        # cannot do that for builtin methods)
-        self.create_subscription(Image, depth_topic, lambda m: self.depth_buf.append(m), 5)
+        self.cams = []
+        self.cam_img_pubs = {}
+        for name in cam_names:
+            rgb_t, depth_t, info_t, scale = CAMERAS[name]
+            cam = _Camera(name, scale)
+            # (lambdas with default args bind each camera; rclpy cannot inspect builtin methods like append)
+            self.create_subscription(Image, rgb_t, lambda m, c=cam: setattr(c, "latest", m), 2)
+            self.create_subscription(Image, depth_t, lambda m, c=cam: c.depth_buf.append(m), 5)
+            self.create_subscription(CameraInfo, info_t, lambda m, c=cam: setattr(c, "info", m), 2)
+            self.cam_img_pubs[name] = self.create_publisher(Image, f"/findit/perception/{name}/image", 2)
+            self.cams.append(cam)
+        self.get_logger().info("cameras: " + ", ".join(f"{c.name} ({CAMERAS[c.name][0]})" for c in self.cams))
 
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.busy = threading.Event()
@@ -136,7 +164,7 @@ class PerceptionNode(Node):
         return t.transform.translation.x, t.transform.translation.y, yaw
 
     def _tick(self):
-        if self.latest is None or self.busy.is_set():
+        if self.busy.is_set() or not any(c.latest is not None for c in self.cams):
             return
         pose = self._pose()
         if pose is None and not self.every_frame:
@@ -147,44 +175,57 @@ class PerceptionNode(Node):
         if not self.every_frame and not self.keyframes.check(*pose, now):
             return
         self.busy.set()
-        self.worker.submit(self._process, self.latest, pose)
+        jobs = [(c, c.latest) for c in self.cams if c.latest is not None]
+        self.worker.submit(self._process_all, jobs, pose)
 
-    def _matching_depth(self, msg):
+    def _process_all(self, jobs, pose):
+        try:
+            for cam, msg in jobs:
+                self._process(cam, msg, pose)
+        finally:
+            self.busy.clear()
+
+    @staticmethod
+    def _matching_depth(cam, msg):
         """Depth image with the stamp closest to the RGB image (None if > 0.1 s apart)."""
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         best, best_dt = None, 0.1
-        for d in list(self.depth_buf):
+        for d in list(cam.depth_buf):
             dt = abs(d.header.stamp.sec + d.header.stamp.nanosec * 1e-9 - t)
             if dt <= best_dt:
                 best, best_dt = d, dt
         return best
 
-    def _process(self, msg, pose):
+    def _process(self, cam, msg, pose):
         try:
             from PIL import Image as PILImage
             rgb = image_to_rgb(msg)
-            if self.scale != 1.0:
+            if cam.scale != 1.0:
                 h, w = rgb.shape[:2]
-                rgb = np.asarray(PILImage.fromarray(rgb).resize((int(w * self.scale), int(h * self.scale))))
+                rgb = np.asarray(PILImage.fromarray(rgb).resize((int(w * cam.scale), int(h * cam.scale))))
             dets = self.pipe(rgb, self.prompts)
             self.pipe_times.append(self.pipe.timings["total"])
             overlay = draw_detections(rgb, dets)
-            self.img_pub.publish(rgb_to_image(overlay, msg.header))
+            out = rgb_to_image(overlay, msg.header)
+            self.cam_img_pubs[cam.name].publish(out)
+            if cam is self.cams[0]:
+                self.img_pub.publish(out)                       # RViz "Perception" panel: first camera
             h, w = rgb.shape[:2]
-            depth_msg = self._matching_depth(msg)
+            depth_msg = self._matching_depth(cam, msg)
             depth = None
             if depth_msg is not None:
                 import cv2
                 depth = cv2.resize(depth_to_m(depth_msg), (w, h), interpolation=cv2.INTER_NEAREST)
-            K = self._intrinsics(w, h)
+            K = self._intrinsics(cam, w, h)
             T_cam = self._camera_pose(msg)
             payload = {
+                "camera": cam.name,
                 "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
                 "frame_id": msg.header.frame_id,
                 "pose": None if pose is None else [round(v, 3) for v in pose],
                 "camera_pose": None if T_cam is None else np.round(T_cam, 5).tolist(),
                 "K": None if K is None else np.round(K, 3).tolist(),
-                "image_scale": self.scale,
+                "image_scale": cam.scale,
                 "timings_ms": {k: round(v * 1000, 1) for k, v in self.pipe.timings.items()},
                 "detections": [d.to_dict() for d in dets],
             }
@@ -195,18 +236,18 @@ class PerceptionNode(Node):
             if self.save_dir:
                 self._save(rgb, overlay, depth, depth_msg, dets, payload)
             self.n_done += 1
+            cam.n_done += 1
             labels = ", ".join(f"{d.label} {d.score:.2f}" for d in dets) or "nothing"
-            self.get_logger().info(f"keyframe {self.n_done}: {len(dets)} objects in "
+            self.get_logger().info(f"[{cam.name}] keyframe {self.n_done}: {len(dets)} objects in "
                                    f"{self.pipe.timings['total'] * 1000:.0f} ms -> {labels}{map_note}")
         except Exception as e:  # noqa: BLE001
-            self.get_logger().error(f"perception failed: {e!r}")
-        finally:
-            self.busy.clear()
+            self.get_logger().error(f"[{cam.name}] perception failed: {e!r}")
 
     # ------------------------------------------------------------ 3D mapping
-    def _intrinsics(self, w, h):
+    @staticmethod
+    def _intrinsics(cam, w, h):
         """Camera matrix scaled from the camera_info size to the processed image size."""
-        info = self.cam_info
+        info = cam.info
         if info is None or info.width == 0:
             return None
         K = np.array(info.k, dtype=np.float64).reshape(3, 3)
@@ -286,7 +327,8 @@ class PerceptionNode(Node):
         panel = np.concatenate([
             titled(rgb, "RGB camera"),
             titled(depth_vis, f"Depth (0-{self.depth_max_vis:.0f} m: near warm, far cool)"),
-            titled(overlay, f"Grounding DINO + SAM 2: {n} objects, {payload['timings_ms']['total']:.0f} ms"),
+            titled(overlay, f"{payload['camera']}: detector + SAM 2: {n} objects, "
+                            f"{payload['timings_ms']['total']:.0f} ms"),
         ], axis=1)
         PILImage.fromarray(panel).save(base + "_panel.png")
         with open(base + ".json", "w") as f:
@@ -299,8 +341,9 @@ class PerceptionNode(Node):
         mean = sum(self.pipe_times) / len(self.pipe_times)
         rate = self.n_done / (time.monotonic() - self.t_start)
         mem = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+        per_cam = ", ".join(f"{c.name} {c.n_done}" for c in self.cams)
         self.get_logger().info(f"pipeline {mean * 1000:.0f} ms ({1 / mean:.1f} Hz max), "
-                               f"keyframes processed {rate:.2f}/s, peak GPU {mem:.2f} GiB")
+                               f"images processed {rate:.2f}/s ({per_cam}), peak GPU {mem:.2f} GiB")
         self.pipe_times.clear()
 
 

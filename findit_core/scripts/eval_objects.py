@@ -31,6 +31,7 @@ def main():
     ap.add_argument("--lenient", action="store_true", help="desk = table and monitor = television (one class each)")
     ap.add_argument("--keyframes", help="keyframe folder: also report recall over the objects the camera "
                                         "actually saw (unoccluded, < 6 m, in >= 2 keyframes)")
+    ap.add_argument("--cameras", default="", help="coverage from these cameras only (default: all)")
     a = ap.parse_args()
     pred = json.load(open(a.pred))["objects"]
     gt = reclassify(json.load(open(a.gt))["objects"])
@@ -56,16 +57,20 @@ def main():
     if a.keyframes:
         import glob
         import os
+        cams = [c.strip() for c in a.cameras.split(",") if c.strip()]
+
         def frames():
             for path in sorted(glob.glob(os.path.join(a.keyframes, "kf_[0-9][0-9][0-9][0-9].json"))):
                 meta = json.load(open(path))
+                if cams and meta.get("camera", "front") not in cams:
+                    continue
                 if meta.get("camera_pose") and meta.get("K") and os.path.exists(path[:-5] + "_depth.npy"):
                     yield np.load(path[:-5] + "_depth.npy"), np.array(meta["K"]), np.array(meta["camera_pose"])
         objs = [g for g in gt if g.get("kind", "object") == "object" and (classes is None or g["class"] in classes)]
         vis = visible_gt(objs, frames())
         seen_gt = [objs[i] for i in vis]
         n_gt_v, _, tp_v, _, _, _, _ = evaluate(pred, seen_gt, a.dist, a.lenient, classes)
-        print(f"\nCOVERAGE: the camera saw {len(seen_gt)} of {len(objs)} ground-truth objects "
+        print(f"\nCOVERAGE ({a.cameras or 'all cameras'}): the camera saw {len(seen_gt)} of {len(objs)} ground-truth objects "
               f"({len(seen_gt) / max(len(objs), 1):.0%}); recall over those: "
               f"{sum(tp_v.values()) / max(len(seen_gt), 1):.2f}")
         print(f"{'class':20s} {'GT':>4s} {'seen':>5s} {'found':>6s}")

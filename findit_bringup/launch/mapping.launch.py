@@ -14,6 +14,7 @@ Usage:
   ros2 launch findit_bringup mapping.launch.py localization:=true   # reuse saved map
 """
 
+import math
 import os
 
 from launch import LaunchDescription
@@ -50,6 +51,9 @@ RTABMAP_ARGS = " ".join(
 )
 
 
+MAST_TILT_DEG = 20.0   # must match tools/add_mast_camera.py
+
+
 def generate_launch_description():
     use_sim_time = LaunchConfiguration("use_sim_time")
     localization = LaunchConfiguration("localization")
@@ -65,6 +69,27 @@ def generate_launch_description():
         arguments=[
             "--frame-id", "front_stereo_camera_left_rgb",
             "--child-frame-id", "front_stereo_camera_left_optical",
+        ],
+        parameters=[{"use_sim_time": use_sim_time}],
+    )
+
+    # Mast camera (tools/add_mast_camera.py): Isaac publishes base_link -> mast_camera (robot-aligned,
+    # 1.3 m up); images are stamped mast_camera_optical = tilted 20 deg down, then the usual optical axes
+    # (z forward, x right, y down). Harmless when the scene has no mast camera.
+    def _quat_mul(a, b):
+        ax, ay, az, aw = a
+        bx, by, bz, bw = b
+        return (aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz)
+    half = math.radians(MAST_TILT_DEG) / 2
+    qx, qy, qz, qw = _quat_mul((0.0, math.sin(half), 0.0, math.cos(half)), (-0.5, 0.5, -0.5, 0.5))
+    mast_optical = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="mast_camera_optical_tf",
+        arguments=[
+            "--frame-id", "mast_camera", "--child-frame-id", "mast_camera_optical",
+            "--qx", f"{qx:.6f}", "--qy", f"{qy:.6f}", "--qz", f"{qz:.6f}", "--qw", f"{qw:.6f}",
         ],
         parameters=[{"use_sim_time": use_sim_time}],
     )
@@ -138,6 +163,7 @@ def generate_launch_description():
                                   description="true = localize in the saved map instead of building a new one"),
             DeclareLaunchArgument("rviz", default_value="true"),
             optical_frame_fix,
+        mast_optical,
             depth_cloud,
             rtabmap,
             rviz_node,

@@ -25,10 +25,12 @@ from findit_core.mapping import ObjectMap
 from findit_core.perception.prompts import CLIP_TEMPLATE, OFFICE_PROMPTS
 
 
-def load_keyframes(folder):
+def load_keyframes(folder, cameras=None):
     for path in sorted(glob.glob(os.path.join(folder, "kf_[0-9][0-9][0-9][0-9].json"))):
         base = path[:-5]
         meta = json.load(open(path))
+        if cameras and meta.get("camera", "front") not in cameras:
+            continue
         if meta.get("camera_pose") is None or meta.get("K") is None:
             continue
         if not (os.path.exists(base + "_depth.npy") and os.path.exists(base + "_masks.npz")):
@@ -79,6 +81,7 @@ def main():
     ap.add_argument("--max-depth", type=float, default=6.0)
     ap.add_argument("--merge-clip", type=float, default=0.8)
     ap.add_argument("--merge-overlap", type=float, default=0.25)
+    ap.add_argument("--cameras", default="", help="only these cameras, e.g. front or mast (default: all)")
     ap.add_argument("--clip-weight", type=float, default=0.0,
                     help="CLIP second opinion on labels (0 = off; the live node uses 0.5)")
     a = ap.parse_args()
@@ -97,7 +100,8 @@ def main():
         m.set_text_features(OFFICE_PROMPTS, torch.nn.functional.normalize(f, dim=-1).numpy(), a.clip_weight)
         print(f"CLIP label check on: weight {a.clip_weight}, {len(OFFICE_PROMPTS)} labels")
     times = []
-    for name, dets, depth, K, T in load_keyframes(a.keyframes):
+    cams = [c.strip() for c in a.cameras.split(",") if c.strip()]
+    for name, dets, depth, K, T in load_keyframes(a.keyframes, cams):
         t = time.perf_counter()
         m.integrate(dets, depth, K, T)
         times.append(time.perf_counter() - t)

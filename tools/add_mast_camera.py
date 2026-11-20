@@ -14,8 +14,10 @@ What it creates (node types copied from the robot's own front-camera graphs, see
                                                           -> /mast_camera/depth      (depth, metres)
                                                           -> /mast_camera/camera_info
         all stamped with frame_id "mast_camera_optical"
-  TF: mast_camera is added to the robot's base_link -> sensors transform tree, so Isaac publishes
-      base_link -> mast_camera exactly; mapping.launch.py adds mast_camera -> mast_camera_optical.
+  TF: published by OUR launch file, not by Isaac (editing Isaac's TF graph at runtime didn't take
+      effect): mapping.launch.py publishes front_stereo_camera -> mast_camera (fixed offset, both
+      robot-aligned) and mast_camera -> mast_camera_optical (tilt + optical axes).
+      Keep X / Z / TILT_DEG here in sync with MAST_* in findit_bringup/launch/mapping.launch.py.
 The camera has no body or collider (a "virtual mast"): the LiDAR and physics don't see it.
 """
 
@@ -46,7 +48,6 @@ if stage.GetPrimAtPath(MAST):
 # --- mast frame (robot-aligned) and the camera -------------------------------------------------
 mast = UsdGeom.Xform.Define(stage, MAST)
 mast.AddTranslateOp().Set(Gf.Vec3d(X, 0.0, Z))
-mast.GetPrim().CreateAttribute("isaac:nameOverride", Sdf.ValueTypeNames.String).Set("mast_camera")
 
 cam = UsdGeom.Camera.Define(stage, CAM)
 front = UsdGeom.Camera(stage.GetPrimAtPath(SENSORS + "/front_hawk/left/camera_left"))
@@ -111,15 +112,15 @@ og.Controller.edit(
 # camera relationship set through USD (works on every Isaac version)
 stage.GetPrimAtPath(GRAPH + "/render_product").GetRelationship("inputs:cameraPrim").SetTargets([Sdf.Path(CAM)])
 
-# --- TF: let Isaac publish base_link -> mast_camera ---------------------------------------------
+# --- TF: published by mapping.launch.py. Undo the earlier version of this script, which added the
+# mast to Isaac's TF graph (it would publish a second, conflicting mast_camera frame once reloaded).
 tf = stage.GetPrimAtPath(TF_NODE)
 if tf:
     rel = tf.GetRelationship("inputs:targetPrims")
-    targets = [t for t in rel.GetTargets() if str(t) != MAST]
-    rel.SetTargets(targets + [Sdf.Path(MAST)])
-    print(f"TF: added {MAST} to {TF_NODE} ({len(targets) + 1} sensor frames)")
-else:
-    print(f"WARNING: {TF_NODE} not found, no TF for the mast camera")
+    targets = rel.GetTargets()
+    if any(str(t) == MAST for t in targets):
+        rel.SetTargets([t for t in targets if str(t) != MAST])
+        print(f"TF: removed {MAST} from Isaac's TF graph (TF now comes from mapping.launch.py)")
 
 print(f"mast camera at x={X} z={Z} m (chassis_link), tilted {TILT_DEG} deg down, {WIDTH}x{HEIGHT}")
 print("topics after Play: /mast_camera/image_raw, /mast_camera/depth, /mast_camera/camera_info")

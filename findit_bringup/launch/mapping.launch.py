@@ -51,7 +51,12 @@ RTABMAP_ARGS = " ".join(
 )
 
 
-MAST_TILT_DEG = 20.0   # must match tools/add_mast_camera.py
+# Mast camera mount (must match tools/add_mast_camera.py). Positions relative to chassis_link, from
+# tools/inspect_cameras.py: front Hawk mount (TF frame "front_stereo_camera") at (0.1003, 0.075, 0.3459),
+# mast at (0.10, 0, 1.30); both robot-aligned, so mast = front_stereo_camera + the difference.
+MAST_XYZ = (0.10, 0.0, 1.30)
+FRONT_HAWK_XYZ = (0.1003, 0.075, 0.3459)
+MAST_TILT_DEG = 20.0
 
 
 def generate_launch_description():
@@ -73,9 +78,18 @@ def generate_launch_description():
         parameters=[{"use_sim_time": use_sim_time}],
     )
 
-    # Mast camera (tools/add_mast_camera.py): Isaac publishes base_link -> mast_camera (robot-aligned,
-    # 1.3 m up); images are stamped mast_camera_optical = tilted 20 deg down, then the usual optical axes
-    # (z forward, x right, y down). Harmless when the scene has no mast camera.
+    # Mast camera (tools/add_mast_camera.py): front_stereo_camera -> mast_camera (fixed offset), then
+    # mast_camera -> mast_camera_optical = tilted 20 deg down + the usual optical axes (z forward,
+    # x right, y down); its images are stamped mast_camera_optical. Harmless without a mast camera.
+    dx, dy, dz = (m - f for m, f in zip(MAST_XYZ, FRONT_HAWK_XYZ))
+    mast_mount = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="mast_camera_mount_tf",
+        arguments=["--frame-id", "front_stereo_camera", "--child-frame-id", "mast_camera",
+                   "--x", f"{dx:.4f}", "--y", f"{dy:.4f}", "--z", f"{dz:.4f}"],
+        parameters=[{"use_sim_time": use_sim_time}],
+    )
     def _quat_mul(a, b):
         ax, ay, az, aw = a
         bx, by, bz, bw = b
@@ -163,6 +177,7 @@ def generate_launch_description():
                                   description="true = localize in the saved map instead of building a new one"),
             DeclareLaunchArgument("rviz", default_value="true"),
             optical_frame_fix,
+        mast_mount,
         mast_optical,
             depth_cloud,
             rtabmap,

@@ -50,7 +50,12 @@ def draw(graph: dict, seg, g: Grid, path: str, scale: int = 2) -> None:
     img[g.grid == 0] = (235, 235, 235)
     img[g.grid > 50] = (40, 40, 40)
     for r in graph["rooms"]:
-        img[seg.labels == r["id"]] = colour(r["id"])
+        m = seg.labels == r["id"]
+        img[m] = colour(r["id"])
+        if r.get("visited") is False:                       # not entered: hatched
+            yy, xx = np.nonzero(m)
+            hatch = ((yy + xx) // 4) % 3 == 0
+            img[yy[hatch], xx[hatch]] = (90, 90, 90)
     img = cv2.resize(img[::-1], (W * scale, H * scale), interpolation=cv2.INTER_NEAREST)
 
     def px(xy):
@@ -63,7 +68,8 @@ def draw(graph: dict, seg, g: Grid, path: str, scale: int = 2) -> None:
             cv2.circle(img, px(o["centroid"]), 3, (60, 60, 60), -1)
     for r in graph["rooms"]:
         x, y = px(r["centroid"])
-        for txt, dy, s in ((f"{r['id']} {r['name']}", 0, 0.45), (f"{r['area_m2']:.0f} m2, {len(r['objects'])} obj", 14, 0.35)):
+        sub = f"{r['area_m2']:.0f} m2, {len(r['objects'])} obj" + (", not entered" if r.get("visited") is False else "")
+        for txt, dy, s in ((f"{r['id']} {r['name']}", 0, 0.45), (sub, 14, 0.35)):
             cv2.putText(img, txt, (x - 30, y + dy), cv2.FONT_HERSHEY_SIMPLEX, s, (255, 255, 255), 3, cv2.LINE_AA)
             cv2.putText(img, txt, (x - 30, y + dy), cv2.FONT_HERSHEY_SIMPLEX, s, (0, 0, 0), 1, cv2.LINE_AA)
     cv2.imwrite(path, img)
@@ -79,14 +85,22 @@ def main():
     ap.add_argument("--min-room", type=float, default=3.0, help="m^2")
     ap.add_argument("--open-ratio", type=float, default=0.9,
                     help="merge two rooms if their border is wider than this x sqrt(smaller room's area)")
+    ap.add_argument("--keyframes", help="keyframe folder: robot poses -> which rooms the robot entered")
     ap.add_argument("--no-structure-walls", action="store_true",
                     help="don't add camera-mapped glass partitions / walls to the LiDAR grid")
     a = ap.parse_args()
 
     g = load_grid(a.grid)
     objects = json.load(open(a.objects))
+    robot_xy = None
+    if a.keyframes:
+        import glob
+        poses = [json.load(open(p)).get("pose")
+                 for p in sorted(glob.glob(os.path.join(a.keyframes, "kf_[0-9][0-9][0-9][0-9].json")))]
+        robot_xy = [p[:2] for p in poses if p]
+        print(f"{len(robot_xy)} robot poses from {a.keyframes}")
     t = time.perf_counter()
-    graph, seg = build_scene_graph(g, objects, structure_walls=not a.no_structure_walls, seed_dist=a.seed_dist,
+    graph, seg = build_scene_graph(g, objects, robot_xy=robot_xy, structure_walls=not a.no_structure_walls, seed_dist=a.seed_dist,
                                    max_door_m=a.max_door, min_room_m2=a.min_room, open_ratio=a.open_ratio)
     dt = time.perf_counter() - t
     os.makedirs(a.out, exist_ok=True)
@@ -95,10 +109,12 @@ def main():
     draw(graph, seg, g, os.path.join(a.out, "scene_graph.png"))
 
     print(f"{len(graph['rooms'])} rooms, {len(graph['connections'])} connections, {graph['stats']} in {dt:.1f} s")
-    print(f"{'id':>3s} {'name':14s} {'m2':>6s} {'obj':>4s}  top labels")
+    print(f"{'id':>3s} {'name':14s} {'m2':>6s} {'size m':>10s} {'obj':>4s} {'entered':>7s}  top labels")
     for r in graph["rooms"]:
         top = ", ".join(f"{k} {v}" for k, v in list(r["label_counts"].items())[:4])
-        print(f"{r['id']:3d} {r['name']:14s} {r['area_m2']:6.0f} {len(r['objects']):4d}  {top}")
+        ent = "-" if r["visited"] is None else ("yes" if r["visited"] else "NO")
+        size = f"{r['rect_m'][0]:.0f} x {r['rect_m'][1]:.0f}"
+        print(f"{r['id']:3d} {r['name']:14s} {r['area_m2']:6.0f} {size:>10s} {len(r['objects']):4d} {ent:>7s}  {top}")
     kinds = {}
     for c in graph["connections"]:
         kinds[c["kind"]] = kinds.get(c["kind"], 0) + 1

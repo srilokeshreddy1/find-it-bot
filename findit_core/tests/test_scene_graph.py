@@ -87,3 +87,14 @@ def test_build_scene_graph():
     (c,) = graph["connections"]
     assert c["kind"] == "door" and c["door_objects"] == [7]
     assert graph["stats"]["objects_without_room"] == 0
+
+
+def test_corridor_and_not_entered():
+    g = _grid(20, 8)
+    _wall_x(g, 6, gaps=[(3.5, 4.4)])
+    g[int(2.5 / RES):int(2.6 / RES), int(6 / RES):] = 100     # corridor 6..20 x 0..2.5 below a wall
+    g[int(2.5 / RES):int(2.6 / RES), int(12 / RES):int(13 / RES)] = 0
+    graph, _ = build_scene_graph(Grid(g, np.zeros(2), RES), {"objects": []}, robot_xy=[(3, 4), (10, 1.2)])
+    by_name = {r["name"]: r for r in graph["rooms"]}
+    assert "corridor" in by_name and by_name["corridor"]["visited"] is True
+    assert any(r["visited"] is False for r in graph["rooms"])

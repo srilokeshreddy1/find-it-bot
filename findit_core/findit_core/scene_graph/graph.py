@@ -94,7 +94,9 @@ def relations(objects, near_m: float = 1.0, max_near: int = 3) -> list[dict]:
 ROOM_RULES = [
     ("toilet", lambda n, r: n["sink"] >= 1),
     ("kitchen", lambda n, r: n["coffee machine"] + n["cup"] + n["bottle"] >= 2),
-    ("corridor", lambda n, r: r["elongation"] >= 4 and r["max_clearance_m"] < 1.5),
+    # long and narrow (rotated bounding rectangle) with few objects; a strip of sofas is a lounge
+    ("corridor", lambda n, r: r["elongation"] >= 2.4 and r["rect_m"][1] <= 5.5
+     and sum(n.values()) <= r["area_m2"] / 15),
     ("meeting room", lambda n, r: n["chair"] + n["office chair"] >= 4 and n["table"] + n["desk"] >= 1
      and r["area_m2"] < 80 and n["computer monitor"] + n["television"] <= 2),
     ("open office", lambda n, r: n["desk"] + n["table"] >= 3 or n["computer monitor"] + n["television"] >= 3),
@@ -130,8 +132,10 @@ def assign_rooms(objects, seg: RoomSegmentation, g: Grid, max_m: float = 1.5) ->
             o["room"] = int(lut[idx[r, c]])
 
 
-def build_scene_graph(g: Grid, objects_json: dict, structure_walls: bool = True,
+def build_scene_graph(g: Grid, objects_json: dict, structure_walls: bool = True, robot_xy=None,
                       **seg_kw) -> tuple[dict, RoomSegmentation]:
+    """robot_xy: robot positions during exploration (e.g. keyframe poses); rooms the robot never drove
+    into get visited = False (closed rooms it only saw through glass or an open door)."""
     objs = [dict(o) for o in objects_json["objects"]]
     doors = [o for o in objs if o.get("kind") == "structure" and o["label"] in DOOR_LABELS]
     things = [o for o in objs if o.get("kind", "object") == "object"]
@@ -142,11 +146,18 @@ def build_scene_graph(g: Grid, objects_json: dict, structure_walls: bool = True,
     assign_rooms(objs, seg, g)
     rels = relations(things)
 
+    visits = Counter()
+    if robot_xy is not None and len(robot_xy):
+        rr, cc = g.to_cell(np.asarray(robot_xy, float)[:, :2])
+        ok = (rr >= 0) & (rr < seg.labels.shape[0]) & (cc >= 0) & (cc < seg.labels.shape[1])
+        visits.update(seg.labels[rr[ok], cc[ok]].tolist())
     rooms = []
     for rid, r in seg.rooms.items():
         inside = [o for o in things if o["room"] == rid]
         rooms.append({"id": rid, "name": name_room([o["label"] for o in inside], r), "name_source": "rules",
-                      **r, "objects": [o["id"] for o in inside],
+                      **r, "visited": None if robot_xy is None else visits[rid] > 0,
+                      "robot_poses": None if robot_xy is None else visits[rid],
+                      "objects": [o["id"] for o in inside],
                       "label_counts": dict(Counter(o["label"] for o in inside).most_common())})
     connections = []
     for b in seg.borders:

@@ -57,7 +57,8 @@ class Border:
 @dataclass
 class RoomSegmentation:
     labels: np.ndarray          # int32 (H, W): 0 = not space, 1..N = room id
-    rooms: dict                 # id -> {"area_m2", "centroid", "bbox", "polygon", "max_clearance_m", "elongation"}
+    rooms: dict                 # id -> {"area_m2", "centroid", "bbox", "polygon", "max_clearance_m", "rect_m",
+                                #        "elongation"}
     borders: list               # [Border]
 
 
@@ -216,6 +217,12 @@ def segment_rooms(g: Grid, doors_xy=(), seed_dist: float = 0.55, max_door_m: flo
         if not changed:
             break
     labels = relabel()
+    # tiny rooms with no neighbour to join are scan leaks (LiDAR through glass, map edges): drop them
+    ids, counts = np.unique(labels[labels > 0], return_counts=True)
+    touching = {k for pair in _borders(labels) for k in pair}
+    for rid, cnt in zip(ids, counts):
+        if cnt * g.resolution ** 2 < min_room_m2 and rid not in touching:
+            labels[labels == rid] = 0
 
     # renumber 1..N by area (largest first)
     ids, counts = np.unique(labels[labels > 0], return_counts=True)
@@ -239,6 +246,9 @@ def segment_rooms(g: Grid, doors_xy=(), seed_dist: float = 0.55, max_door_m: flo
             "bbox": np.round([w[:, 0].min(), w[:, 1].min(), w[:, 0].max(), w[:, 1].max()], 2).tolist(),
             "polygon": np.round(g.to_world(poly[:, 1], poly[:, 0]), 2).tolist(),
             "max_clearance_m": round(float(dist[m].max()), 2),
+            # smallest rotated rectangle around the room: [length, width] in metres (furniture inside a
+            # room doesn't change it, unlike the clearance)
+            "rect_m": [round(float(max(rw, rh) * g.resolution), 1), round(float(min(rw, rh) * g.resolution), 1)],
             "elongation": round(float(max(rw, rh) / max(min(rw, rh), 1)), 1),
         }
     borders = []

@@ -44,6 +44,7 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import MarkerArray
 
+from findit_core.eval.metrics import parse_gates
 from findit_core.mapping import ObjectMap
 from findit_core.perception import KeyframeSelector, PerceptionPipeline, draw_detections
 from findit_core.perception.prompts import CLIP_TEMPLATE, OFFICE_PROMPTS, STRUCTURE
@@ -100,7 +101,11 @@ class PerceptionNode(Node):
                                  max_depth=p("max_depth", 6.0).value,
                                  min_views=p("min_views", 3).value,
                                  min_score=p("min_score", 0.4).value,
-                                 min_z=p("min_z", 0.05).value, max_z=p("max_z", 2.5).value)
+                                 min_z=p("min_z", 0.05).value, max_z=p("max_z", 2.5).value,
+                                 # noisy labels kept out of the stable map (still in objects_all.json):
+                                 # YOLO-World's "cabinet" was wrong 21 of 22 times (walls, desk fronts, doors)
+                                 label_gates=parse_gates(
+                                     [g for g in p("label_gates", "cabinet=drop").value.split(",") if g.strip()]))
         self.save_objects_every = p("save_objects_every", 5).value
         self.clip_weight = p("clip_weight", 0.0).value          # CLIP second opinion on labels: off, it did not help (Day 4 eval)
         if self.map_objects:

@@ -95,7 +95,7 @@ ROOM_RULES = [
     ("toilet", lambda n, r: n["sink"] >= 1),
     ("kitchen", lambda n, r: n["coffee machine"] + n["cup"] + n["bottle"] >= 2),
     # long and narrow (rotated bounding rectangle) with few objects; a strip of sofas is a lounge
-    ("corridor", lambda n, r: r["elongation"] >= 2.4 and r["rect_m"][1] <= 5.5
+    ("corridor", lambda n, r: r["elongation"] >= 2.2 and r["rect_m"][1] <= 5.5
      and sum(n.values()) <= r["area_m2"] / 15),
     ("meeting room", lambda n, r: n["chair"] + n["office chair"] >= 4 and n["table"] + n["desk"] >= 1
      and r["area_m2"] < 80 and n["computer monitor"] + n["television"] <= 2),

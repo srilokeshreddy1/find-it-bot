@@ -15,7 +15,8 @@ import json
 import numpy as np
 
 from findit_core.eval.gt_classes import MAIN
-from findit_core.eval.metrics import evaluate, merge_fragments, reclassify, visible_gt
+from findit_core.eval.metrics import (apply_gates, evaluate, merge_fragments, parse_gates, reclassify,
+                                      visible_gt)
 
 
 def main():
@@ -32,18 +33,29 @@ def main():
     ap.add_argument("--keyframes", help="keyframe folder: also report recall over the objects the camera "
                                         "actually saw (unoccluded, < 6 m, in >= 2 keyframes)")
     ap.add_argument("--cameras", default="", help="coverage from these cameras only (default: all)")
+    ap.add_argument("--overlap", type=float, default=0.0,
+                    help="also match a same-class GT box whose floor-plan footprint the object covers by at "
+                         "least this share (e.g. 0.3; for big objects seen from one side)")
+    ap.add_argument("--gate", nargs="*", default=[],
+                    help="stricter stable rule per label, e.g. cabinet=5:0.6 (views:score) or cabinet=drop")
     a = ap.parse_args()
     pred = json.load(open(a.pred))["objects"]
+    gates = parse_gates(a.gate)
+    if gates:
+        n0 = len(pred)
+        pred = apply_gates(pred, gates)
+        print(f"gates {gates}: removed {n0 - len(pred)} objects")
     gt = reclassify(json.load(open(a.gt))["objects"])
     n_raw = len(gt)
     if not a.keep_pieces:
         gt = merge_fragments(gt, lenient=a.lenient)
     classes = None if a.all_classes else MAIN
-    n_gt, n_pred, tp, dup, fp, confusion, offsets = evaluate(pred, gt, a.dist, a.lenient, classes)
+    n_gt, n_pred, tp, dup, fp, confusion, offsets = evaluate(pred, gt, a.dist, a.lenient, classes, a.overlap)
     n_struct = sum(1 for o in pred if o.get("kind") == "structure")
     print(f"map: {len(pred)} objects ({n_struct} structure, not scored); GT: {len(gt)} objects "
           f"({n_raw} assets{'' if a.keep_pieces else ', touching pieces joined'}); "
-          f"match distance {a.dist} m{'; desk = table, monitor = TV' if a.lenient else ''}\n")
+          f"match distance {a.dist} m{f' or footprint overlap >= {a.overlap}' if a.overlap else ''}"
+          f"{'; desk = table, monitor = TV' if a.lenient else ''}\n")
 
     print(f"{'class':20s} {'GT':>4s} {'map':>4s} {'TP':>4s} {'dup':>4s} {'FP':>4s} {'prec':>6s} {'recall':>6s}")
     T = P = G = 0
@@ -69,7 +81,7 @@ def main():
         objs = [g for g in gt if g.get("kind", "object") == "object" and (classes is None or g["class"] in classes)]
         vis = visible_gt(objs, frames())
         seen_gt = [objs[i] for i in vis]
-        n_gt_v, _, tp_v, _, _, _, _ = evaluate(pred, seen_gt, a.dist, a.lenient, classes)
+        n_gt_v, _, tp_v, _, _, _, _ = evaluate(pred, seen_gt, a.dist, a.lenient, classes, a.overlap)
         print(f"\nCOVERAGE ({a.cameras or 'all cameras'}): the camera saw {len(seen_gt)} of {len(objs)} ground-truth objects "
               f"({len(seen_gt) / max(len(objs), 1):.0%}); recall over those: "
               f"{sum(tp_v.values()) / max(len(seen_gt), 1):.2f}")

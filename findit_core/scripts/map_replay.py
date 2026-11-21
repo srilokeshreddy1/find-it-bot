@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from findit_core.eval.metrics import parse_gates
 from findit_core.mapping import ObjectMap
 from findit_core.perception.prompts import CLIP_TEMPLATE, OFFICE_PROMPTS
 
@@ -84,12 +85,14 @@ def main():
     ap.add_argument("--cameras", default="", help="only these cameras, e.g. front or mast (default: all)")
     ap.add_argument("--clip-weight", type=float, default=0.0,
                     help="CLIP second opinion on labels (0 = off; the live node uses 0.5)")
+    ap.add_argument("--gate", nargs="*", default=[],
+                    help="stricter stable rule per label, e.g. cabinet=5:0.6 (views:score) or cabinet=drop")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
     m = ObjectMap(min_views=a.min_views, min_score=a.min_score, min_z=a.min_z, max_z=a.max_z,
                   min_points=a.min_points, stride=a.stride, erode_px=a.erode, max_depth=a.max_depth,
-                  merge_clip=a.merge_clip, merge_overlap=a.merge_overlap)
+                  merge_clip=a.merge_clip, merge_overlap=a.merge_overlap, label_gates=parse_gates(a.gate))
     if a.clip_weight > 0:
         import open_clip
         import torch

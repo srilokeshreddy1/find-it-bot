@@ -79,7 +79,8 @@ class ObjectMap:
                  max_extent: float = 4.0, merge_overlap: float = 0.25, merge_clip: float = 0.8,
                  min_views: int = 3, min_score: float = 0.4, min_z: float = 0.05, max_z: float = 2.5,
                  refine_every: int = 5, structure_labels=("door", "elevator door", "wall", "window",
-                                                          "glass partition")):
+                                                          "glass partition"),
+                 label_gates: dict | None = None):
         self.voxel, self.stride, self.erode_px = voxel, stride, erode_px
         # connectivity grid for blob clustering: coarser than `voxel`, because far away the
         # sampled pixels are further apart than 5 cm and an object would fall apart
@@ -92,6 +93,8 @@ class ObjectMap:
         # height band in the map frame (floor at z = 0): drops floor "tables"/"rugs" and ceiling lights
         self.min_z, self.max_z = min_z, max_z
         self.structure_labels = set(structure_labels)
+        # stricter stable rule for noisy labels: {label: (min_views, min_score)}
+        self.label_gates = dict(label_gates or {})
         self.text_labels: list[str] = []        # CLIP second opinion: label vocabulary ...
         self.text_feats: np.ndarray | None = None   # ... and its L2-normalised text embeddings
         self.clip_weight = 0.0                   # 0 = detector votes only, 1 = CLIP only
@@ -210,9 +213,13 @@ class ObjectMap:
         self.update_labels(checked)
 
     def stable_objects(self, include_structure: bool = True) -> list[MapObject]:
-        return [o for o in self.objects.values()
-                if o.n_views >= self.min_views and o.best_score >= self.min_score
-                and (include_structure or o.kind == "object")]
+        out = []
+        for o in self.objects.values():
+            views, score = self.label_gates.get(o.label, (self.min_views, self.min_score))
+            if o.n_views >= max(views, self.min_views) and o.best_score >= max(score, self.min_score) \
+                    and (include_structure or o.kind == "object"):
+                out.append(o)
+        return out
 
     def to_json(self, stable_only: bool = True) -> dict:
         objs = self.stable_objects() if stable_only else list(self.objects.values())

@@ -30,6 +30,21 @@ def box_dist(p, g, z_margin=0.3):
     return float(np.hypot(*d))
 
 
+def footprint_overlap(o, g, z_margin=0.3):
+    """Floor-plan overlap of map object o and GT box g, as a share of the smaller footprint
+    (0 if their height ranges don't meet). For big objects (desks, sofas) seen from one side, whose
+    centroid can sit far from the GT box centre although the boxes clearly cover the same thing."""
+    if "bbox_min" not in o:
+        return 0.0
+    plo, phi = np.array(o["bbox_min"]), np.array(o["bbox_max"])
+    glo, ghi = np.array(g["bbox_min"]), np.array(g["bbox_max"])
+    if phi[2] < glo[2] - z_margin or plo[2] > ghi[2] + z_margin:
+        return 0.0
+    inter = np.prod(np.clip(np.minimum(phi[:2], ghi[:2]) - np.maximum(plo[:2], glo[:2]), 0, None))
+    small = min(np.prod(np.maximum(phi[:2] - plo[:2], 1e-3)), np.prod(np.maximum(ghi[:2] - glo[:2], 1e-3)))
+    return float(inter / small)
+
+
 def reclassify(gt):
     """Ground-truth classes from the asset names with the current rules (not the ones stored at export)."""
     out = []
@@ -76,7 +91,9 @@ def merge_fragments(gt, gap=0.15, lenient=True):
     return out
 
 
-def evaluate(pred, gt, dist=0.5, lenient=False, classes=None):
+def evaluate(pred, gt, dist=0.5, lenient=False, classes=None, overlap=0.0):
+    """overlap > 0: a map object also matches a same-class GT box whose floor-plan footprint it covers by at
+    least this share (of the smaller footprint), even if its centroid is further than `dist` away."""
     gts = [g for g in gt if g.get("kind", "object") == "object" and (classes is None or g["class"] in classes)]
     if classes is not None:
         pred = [o for o in pred if SAME.get(o["label"], o["label"]) in classes]
@@ -93,7 +110,8 @@ def evaluate(pred, gt, dist=0.5, lenient=False, classes=None):
         c = gt_class(o["label"], lenient)
         p = np.array(o["centroid"])
         cands = [(box_dist(p, gts[i]), i) for i in by_cls.get(c, [])]
-        cands = [(d, i) for d, i in cands if d <= dist]
+        cands = [(d, i) for d, i in cands
+                 if d <= dist or (overlap > 0 and footprint_overlap(o, gts[i]) >= overlap)]
         if cands:
             free = [(d, i) for d, i in cands if i not in matched]
             if free:
@@ -115,9 +133,9 @@ def evaluate(pred, gt, dist=0.5, lenient=False, classes=None):
 
 
 
-def summary(pred, gt, dist=0.75, lenient=True, classes=MAIN) -> dict:
+def summary(pred, gt, dist=0.75, lenient=True, classes=MAIN, overlap=0.0) -> dict:
     """Headline numbers: precision, recall, F1, per-class recall."""
-    n_gt, n_pred, tp, dup, fp, _, _ = evaluate(pred, gt, dist, lenient, classes)
+    n_gt, n_pred, tp, dup, fp, _, _ = evaluate(pred, gt, dist, lenient, classes, overlap)
     T, P, G = sum(tp.values()), sum(n_pred.values()), sum(n_gt.values())
     prec, rec = T / max(P, 1), T / max(G, 1)
     return {"n_map": P, "tp": T, "dup": sum(dup.values()), "fp": sum(fp.values()), "n_gt": G,
@@ -151,6 +169,31 @@ def visible_gt(gt, keyframes, max_depth=6.0, min_frames=2, margin=0.3):
         vis = ~(np.isfinite(d) & (d > 0) & (d < z[idx] - half[idx] - margin))
         seen[idx[vis]] += 1
     return {i: int(n) for i, n in enumerate(seen) if n >= min_frames}
+
+
+def apply_gates(pred, gates):
+    """Stricter stable rule for noisy labels: gates = {label: (min_views, min_score)}; objects with that
+    label that don't meet it are removed (what-if for ObjectMap(label_gates=...))."""
+    out = []
+    for o in pred:
+        g = gates.get(o.get("label"))
+        if g and (o.get("n_views", 0) < g[0] or o.get("best_score", 0) < g[1]):
+            continue
+        out.append(o)
+    return out
+
+
+def parse_gates(items):
+    """["cabinet=5:0.6", "clock=drop"] -> {"cabinet": (5, 0.6), "clock": (10**9, 2.0)}"""
+    gates = {}
+    for it in items or []:
+        lab, rule = it.split("=", 1)
+        if rule == "drop":
+            gates[lab.replace("_", " ")] = (10 ** 9, 2.0)
+        else:
+            v, sc = rule.split(":")
+            gates[lab.replace("_", " ")] = (int(v), float(sc))
+    return gates
 
 
 def door_recall(pred, gt, dist=0.75):

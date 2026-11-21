@@ -3,12 +3,12 @@
     python findit_core/scripts/caption_rooms.py data/scene_graph/scene_graph.json data/keyframes_office6
 
 For each room, up to `--views` keyframe images are picked:
-  - rooms the robot entered: images taken from inside the room, spread over viewing directions
-    (the mast camera first: it sees more of the room)
-  - rooms it never entered (closed glass offices, stairs): images whose camera looked at the room
-    centre from outside, nearest first
-All images of a room go to the VLM in one question; it answers with a room type and a one-line
-description. The scene graph gets name (from the VLM), name_rules (the rule-based guess), caption,
+  - rooms the robot entered: images taken from inside the room, one per viewing direction, the one
+    showing the most objects (front camera first: the mast camera sees mostly floor)
+  - rooms it never entered (closed offices, stairs): images whose camera looked at the room centre
+    AND whose depth along that ray ends inside the room (not on a wall in front of it), nearest first
+Each image is asked separately (room type from a fixed list + one sentence); the room gets the
+majority type. The scene graph gets name (from the VLM), name_rules (the rule-based guess), caption,
 caption_views; contact sheets of the images used go to <scene graph folder>/rooms/.
 Default model: Qwen2.5-VL-3B-Instruct (~7 GB of GPU memory in bf16). Run it without Isaac.
 """
@@ -22,16 +22,20 @@ import math
 import os
 import re
 import time
+from collections import Counter
 
 import cv2
 import numpy as np
 
+STRUCTURE = {"door", "elevator door", "wall", "window", "glass partition"}
+
+ROOM_TYPES = ["open office", "private office", "meeting room", "corridor", "lobby", "reception", "lounge",
+              "kitchen", "toilet", "staircase", "elevator lobby", "storage room"]
 PROMPT = (
-    "These {n} photos were taken by a robot in ONE area of an office building{where}. "
-    "What kind of place is this area? Reply with JSON only: "
-    '{{"room_type": "<2-3 words, e.g. open office, meeting room, private office, corridor, lobby, '
-    'reception, lounge, kitchen, toilet, staircase, elevator lobby, storage room>", '
-    '"description": "<one sentence about what is in it>"}}'
+    "A robot took this photo in an office building{where}. What kind of place does it show? "
+    "Look at the furniture and the room's shape, not the floor pattern. Choose one of: "
+    + ", ".join(ROOM_TYPES) + ". Reply with JSON only: "
+    '{{"room_type": "<one of the list>", "description": "<one sentence about what is in it>"}}'
 )
 
 
@@ -41,8 +45,9 @@ def load_keyframes(folder):
         m = json.load(open(p))
         rgb = p[:-5] + "_rgb.png"
         if m.get("pose") and m.get("camera_pose") and m.get("K") and os.path.exists(rgb):
-            kfs.append({"rgb": rgb, "camera": m.get("camera", "front"), "pose": m["pose"],
-                        "T": np.array(m["camera_pose"]), "K": np.array(m["K"])})
+            kfs.append({"rgb": rgb, "depth": p[:-5] + "_depth.npy", "camera": m.get("camera", "front"),
+                        "pose": m["pose"], "T": np.array(m["camera_pose"]), "K": np.array(m["K"]),
+                        "n_dets": len([d for d in m.get("detections", []) if d.get("label") not in STRUCTURE])})
     return kfs
 
 
@@ -50,32 +55,46 @@ def inside(poly, xy) -> bool:
     return cv2.pointPolygonTest(np.asarray(poly, np.float32), (float(xy[0]), float(xy[1])), False) >= 0
 
 
-def sees(kf, target, w=960, h=600, max_dist=9.0) -> float | None:
-    """Distance from the camera to `target` (x, y, z) if it is inside this keyframe's image, else None."""
+def sees_inside(kf, room, z=1.0, max_dist=9.0, tol_m=0.5):
+    """True if this keyframe's camera looks at the room centre AND the depth image along that ray
+    ends inside the room (within tol_m of its outline, for glass): not just a wall in front of it."""
+    target = np.array([*room["centroid"], z])
     Tinv = np.linalg.inv(kf["T"])
     p = Tinv[:3, :3] @ target + Tinv[:3, 3]
-    if not 1.0 < p[2] < max_dist:
+    if not 1.0 < p[2] < max_dist or not os.path.exists(kf["depth"]):
         return None
-    u = kf["K"][0, 0] * p[0] / p[2] + kf["K"][0, 2]
-    v = kf["K"][1, 1] * p[1] / p[2] + kf["K"][1, 2]
-    return float(p[2]) if 0.15 * w < u < 0.85 * w and 0.1 * h < v < 0.9 * h else None
+    K = kf["K"]
+    u, v = K[0, 0] * p[0] / p[2] + K[0, 2], K[1, 1] * p[1] / p[2] + K[1, 2]
+    depth = np.load(kf["depth"], mmap_mode="r")
+    h, w = depth.shape
+    if not (0.15 * w < u < 0.85 * w and 0.1 * h < v < 0.9 * h):
+        return None
+    d = float(np.nanmedian(depth[int(v) - 3:int(v) + 4, int(u) - 3:int(u) + 4]))
+    if not np.isfinite(d) or d <= 0:
+        return None
+    ray = np.array([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], 1.0]) * d
+    hit = kf["T"][:3, :3] @ ray + kf["T"][:3, 3]
+    poly = np.asarray(room["polygon"], np.float32)
+    return float(p[2]) if cv2.pointPolygonTest(poly, (float(hit[0]), float(hit[1])), True) >= -tol_m else None
 
 
 def pick_views(room, kfs, n):
     inside_kfs = [k for k in kfs if inside(room["polygon"], k["pose"][:2])]
     if inside_kfs:
-        # spread over headings: one image per 360/n degree sector, mast camera and the room centre first
-        c = np.array(room["centroid"])
+        # spread over headings: one image per 360/n degree sector; in each, the one showing the most
+        # objects (front camera first: it looks straight ahead, the mast camera sees mostly floor)
         chosen = []
         for s in range(n):
             lo = -math.pi + s * 2 * math.pi / n
             sector = [k for k in inside_kfs if lo <= k["pose"][2] < lo + 2 * math.pi / n]
             if sector:
-                chosen.append(min(sector, key=lambda k: (k["camera"] != "mast",
-                                                         np.hypot(*(np.array(k["pose"][:2]) - c)))))
+                chosen.append(max(sector, key=lambda k: (k["n_dets"], k["camera"] == "front")))
         return chosen, "inside"
-    target = np.array([*room["centroid"], 1.0])
-    seen = sorted((d, i) for i, k in enumerate(kfs) if (d := sees(k, target)) is not None)
+    seen = []
+    for i, k in enumerate(kfs):
+        if (d := sees_inside(k, room)) is not None:
+            seen.append((d, i))
+    seen.sort()
     chosen, used = [], set()
     for d, i in seen:                                   # nearest views, not all from one spot
         key = (round(kfs[i]["pose"][0]), round(kfs[i]["pose"][1]))
@@ -162,18 +181,24 @@ def main():
             print(f"{r['id']:3d} {r['name_rules']:14s} -> no image of this room")
             continue
         imgs = [Image.open(k["rgb"]).convert("RGB").resize((640, 400)) for k in views]
-        where = "" if how == "inside" else " (it was seen from outside, through a doorway or glass)"
+        where = "" if how == "inside" else ", looking into a room from outside (through a doorway or glass)"
         t = time.perf_counter()
-        ans = parse(vlm.ask(imgs, PROMPT.format(n=len(imgs), where=where)))
+        # one question per image, then a vote: the 3B model judges single images better than a set
+        answers = [parse(vlm.ask([im], PROMPT.format(where=where))) for im in imgs]
         dt = time.perf_counter() - t
-        if ans["room_type"]:
-            r["name"], r["name_source"] = ans["room_type"], "vlm"
-        r["caption"] = ans["description"]
+        votes = Counter(a["room_type"] for a in answers if a["room_type"])
+        if votes:
+            best = votes.most_common(1)[0][0]
+            r["name"], r["name_source"] = best, "vlm"
+            r["caption"] = next(a["description"] for a in answers if a["room_type"] == best)
+        else:
+            r["caption"] = None
+        r["caption_votes"] = dict(votes)
         r["caption_views"] = [os.path.basename(k["rgb"]) for k in views]
         contact_sheet(imgs, os.path.join(sheets, f"room_{r['id']:02d}.jpg"),
                       f"room {r['id']}: {r['name']} ({how})")
-        print(f"{r['id']:3d} {r['name_rules']:14s} -> {r['name']:18s} {len(views)} views {how:7s} {dt:4.1f} s  "
-              f"{r['caption']}")
+        vt = ", ".join(f"{k} {v}" for k, v in votes.most_common())
+        print(f"{r['id']:3d} {r['name_rules']:14s} -> {r['name']:16s} {how:7s} [{vt}]  {r['caption']}")
     out = a.out or a.scene_graph
     with open(out, "w") as f:
         json.dump(graph, f, indent=1)

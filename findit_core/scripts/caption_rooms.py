@@ -76,7 +76,7 @@ def looks_into(kf, room, min_inside_m=1.0) -> bool:
     return ray_hits_room(kf, room, w / 2, h / 2, depth, min_inside_m)
 
 
-def sees_inside(kf, room, z=1.0, max_dist=9.0, min_inside_m=0.5):
+def sees_inside(kf, room, z=1.0, max_dist=9.0, min_inside_m=None):
     """Distance to the room centre if this keyframe's camera looks at it AND the depth along that ray
     ends inside the room: through an open door, not on the wall, door or glass in front of it."""
     target = np.array([*room["centroid"], z])
@@ -90,6 +90,8 @@ def sees_inside(kf, room, z=1.0, max_dist=9.0, min_inside_m=0.5):
     h, w = depth.shape
     if not (0.15 * w < u < 0.85 * w and 0.1 * h < v < 0.9 * h):
         return None
+    if min_inside_m is None:            # 0.5 m, less for narrow rooms (a 0.9 m wide stairwell)
+        min_inside_m = min(0.5, 0.5 * room.get("max_clearance_m", 1.0))
     return float(p[2]) if ray_hits_room(kf, room, u, v, depth, min_inside_m) else None
 
 
@@ -206,8 +208,11 @@ def main():
         dt = time.perf_counter() - t
         votes = Counter(a["room_type"] for a in answers if a["room_type"])
         top = votes.most_common(2)
-        if top and top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
-            best = top[0][0]                    # a clear majority: the VLM names the room
+        unanimous = len(top) == 1
+        majority = bool(top) and top[0][1] >= 2 and (unanimous or top[0][1] > top[1][1])
+        # seen from outside, the photos also show what's in front of the room: only a unanimous answer
+        if unanimous or (majority and how == "inside"):
+            best = top[0][0]                    # a clear answer: the VLM names the room
             r["name"], r["name_source"] = best, "vlm"
             r["caption"] = next(a["description"] for a in answers if a["room_type"] == best)
         else:                                   # split vote: keep the rule-based name

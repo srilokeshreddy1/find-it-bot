@@ -55,9 +55,30 @@ def inside(poly, xy) -> bool:
     return cv2.pointPolygonTest(np.asarray(poly, np.float32), (float(xy[0]), float(xy[1])), False) >= 0
 
 
-def sees_inside(kf, room, z=1.0, max_dist=9.0, tol_m=0.5):
-    """True if this keyframe's camera looks at the room centre AND the depth image along that ray
-    ends inside the room (within tol_m of its outline, for glass): not just a wall in front of it."""
+def ray_hits_room(kf, room, u, v, depth, min_inside_m):
+    """Depth along pixel (u, v) ends at least min_inside_m inside the room's outline."""
+    d = float(np.nanmedian(depth[int(v) - 3:int(v) + 4, int(u) - 3:int(u) + 4]))
+    if not np.isfinite(d) or d <= 0:
+        return False
+    K = kf["K"]
+    ray = np.array([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], 1.0]) * d
+    hit = kf["T"][:3, :3] @ ray + kf["T"][:3, 3]
+    poly = np.asarray(room["polygon"], np.float32)
+    return cv2.pointPolygonTest(poly, (float(hit[0]), float(hit[1])), True) >= min_inside_m
+
+
+def looks_into(kf, room, min_inside_m=1.0) -> bool:
+    """The image centre looks into the room: what the camera faces is inside it, not a doorway out."""
+    if not os.path.exists(kf["depth"]):
+        return False
+    depth = np.load(kf["depth"], mmap_mode="r")
+    h, w = depth.shape
+    return ray_hits_room(kf, room, w / 2, h / 2, depth, min_inside_m)
+
+
+def sees_inside(kf, room, z=1.0, max_dist=9.0, min_inside_m=0.5):
+    """Distance to the room centre if this keyframe's camera looks at it AND the depth along that ray
+    ends inside the room: through an open door, not on the wall, door or glass in front of it."""
     target = np.array([*room["centroid"], z])
     Tinv = np.linalg.inv(kf["T"])
     p = Tinv[:3, :3] @ target + Tinv[:3, 3]
@@ -69,18 +90,14 @@ def sees_inside(kf, room, z=1.0, max_dist=9.0, tol_m=0.5):
     h, w = depth.shape
     if not (0.15 * w < u < 0.85 * w and 0.1 * h < v < 0.9 * h):
         return None
-    d = float(np.nanmedian(depth[int(v) - 3:int(v) + 4, int(u) - 3:int(u) + 4]))
-    if not np.isfinite(d) or d <= 0:
-        return None
-    ray = np.array([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], 1.0]) * d
-    hit = kf["T"][:3, :3] @ ray + kf["T"][:3, 3]
-    poly = np.asarray(room["polygon"], np.float32)
-    return float(p[2]) if cv2.pointPolygonTest(poly, (float(hit[0]), float(hit[1])), True) >= -tol_m else None
+    return float(p[2]) if ray_hits_room(kf, room, u, v, depth, min_inside_m) else None
 
 
 def pick_views(room, kfs, n):
     inside_kfs = [k for k in kfs if inside(room["polygon"], k["pose"][:2])]
     if inside_kfs:
+        # only images that look into the room (not out of it through a doorway into the next room)
+        inside_kfs = [k for k in inside_kfs if looks_into(k, room)] or inside_kfs
         # spread over headings: one image per 360/n degree sector; in each, the one showing the most
         # objects (front camera first: it looks straight ahead, the mast camera sees mostly floor)
         chosen = []
@@ -177,7 +194,8 @@ def main():
         views, how = pick_views(r, kfs, a.views)
         r.setdefault("name_rules", r["name"])
         if not views:
-            r["caption"], r["caption_views"] = None, []
+            r["name"], r["name_source"] = r["name_rules"], "rules"
+            r["caption"], r["caption_views"], r["caption_votes"] = None, [], {}
             print(f"{r['id']:3d} {r['name_rules']:14s} -> no image of this room")
             continue
         imgs = [Image.open(k["rgb"]).convert("RGB").resize((640, 400)) for k in views]
@@ -187,12 +205,14 @@ def main():
         answers = [parse(vlm.ask([im], PROMPT.format(where=where))) for im in imgs]
         dt = time.perf_counter() - t
         votes = Counter(a["room_type"] for a in answers if a["room_type"])
-        if votes:
-            best = votes.most_common(1)[0][0]
+        top = votes.most_common(2)
+        if top and top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
+            best = top[0][0]                    # a clear majority: the VLM names the room
             r["name"], r["name_source"] = best, "vlm"
             r["caption"] = next(a["description"] for a in answers if a["room_type"] == best)
-        else:
-            r["caption"] = None
+        else:                                   # split vote: keep the rule-based name
+            r["name"], r["name_source"] = r["name_rules"], "rules"
+            r["caption"] = answers[0]["description"] if answers else None
         r["caption_votes"] = dict(votes)
         r["caption_views"] = [os.path.basename(k["rgb"]) for k in views]
         contact_sheet(imgs, os.path.join(sheets, f"room_{r['id']:02d}.jpg"),

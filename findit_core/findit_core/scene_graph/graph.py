@@ -115,16 +115,19 @@ def name_room(labels: list[str], room: dict) -> str:
 def assign_rooms(objects, seg: RoomSegmentation, g: Grid, max_m: float = 1.5) -> None:
     """Sets o["room"]: the room under the object's centroid, or the nearest room cell within max_m
     (furniture stands on occupied cells, so the centroid is often not on a room cell)."""
-    from scipy.ndimage import distance_transform_edt
+    import cv2
     lab = seg.labels
-    d, (ir, ic) = distance_transform_edt(lab == 0, return_indices=True)
+    # nearest room cell for every cell (OpenCV numbers the room cells in raster order, from 1)
+    d, idx = cv2.distanceTransformWithLabels((lab == 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                             labelType=cv2.DIST_LABEL_PIXEL)
+    lut = np.concatenate([[0], lab[lab > 0]])
     for o in objects:
         r, c = g.to_cell(o["centroid"])
         r, c = int(r[0]), int(c[0])
         if not (0 <= r < lab.shape[0] and 0 <= c < lab.shape[1]) or d[r, c] * g.resolution > max_m:
             o["room"] = None
         else:
-            o["room"] = int(lab[ir[r, c], ic[r, c]])
+            o["room"] = int(lut[idx[r, c]])
 
 
 def build_scene_graph(g: Grid, objects_json: dict, structure_walls: bool = True,

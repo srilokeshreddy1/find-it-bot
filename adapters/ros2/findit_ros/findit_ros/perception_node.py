@@ -112,10 +112,10 @@ class PerceptionNode(Node):
         # 20 Hz vs 5.8 Hz, less GPU). Grounding DINO: -p detector:=IDEA-Research/grounding-dino-tiny -p box_threshold:=0.3
         detector = p("detector", "yoloworld:yolov8x-worldv2.pt").value
         box_threshold = p("box_threshold", 0.10).value
-        # optional second detector, e.g. -p second_detector:=IDEA-Research/grounding-dino-tiny
+        # second detector (default: Grounding DINO tiny, split mode; -p second_detector:="" turns it off)
         #   ensemble "split": it only looks for doors / lifts / walls (every `second_every` keyframes)
         #   ensemble "union": both detectors look for everything
-        second = p("second_detector", "").value or None
+        second = p("second_detector", "IDEA-Research/grounding-dino-tiny").value or None
         self.pipe = PerceptionPipeline(detector_id=detector, box_threshold=box_threshold,
                                        second_detector_id=second,
                                        second_threshold=p("second_threshold", 0.30).value,

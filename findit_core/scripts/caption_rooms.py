@@ -92,7 +92,11 @@ def sees_inside(kf, room, z=1.0, max_dist=9.0, min_inside_m=None):
         return None
     if min_inside_m is None:            # 0.5 m, less for narrow rooms (a 0.9 m wide stairwell)
         min_inside_m = min(0.5, 0.5 * room.get("max_clearance_m", 1.0))
-    return float(p[2]) if ray_hits_room(kf, room, u, v, depth, min_inside_m) else None
+    # visible: the depth along the ray ends inside the room, or passes the room centre unblocked
+    # (a stairwell going down: the ray reaches the far wall behind it)
+    d = float(np.nanmedian(depth[int(v) - 3:int(v) + 4, int(u) - 3:int(u) + 4]))
+    passes = np.isfinite(d) and d >= p[2] - 0.3
+    return float(p[2]) if passes or ray_hits_room(kf, room, u, v, depth, min_inside_m) else None
 
 
 def pick_views(room, kfs, n):

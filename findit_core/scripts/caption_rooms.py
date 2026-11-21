@@ -120,7 +120,10 @@ class VLM:
             from transformers import Qwen2_5_VLForConditionalGeneration as Auto
         self.torch = torch
         self.proc = AutoProcessor.from_pretrained(model_id)
-        self.model = Auto.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="cuda").eval()
+        try:                                                 # transformers >= 4.56 calls it dtype
+            self.model = Auto.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cuda").eval()
+        except TypeError:
+            self.model = Auto.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="cuda").eval()
 
     def ask(self, images, prompt: str, max_new_tokens: int = 120) -> str:
         msgs = [{"role": "user", "content": [*({"type": "image"} for _ in images), {"type": "text", "text": prompt}]}]

@@ -208,6 +208,10 @@ class Agent(Node):
                          rooms=goal["room_ids"][:5], target=goal["target"], source=goal["source"],
                          reason=goal["reason"])
             ok, note = {"object": self._object, "room": self._room, "search": self._search}[goal["type"]](goal)
+            if not ok and goal["type"] == "object" and goal.get("search_rooms"):
+                # every candidate failed the check: look for it in the likely rooms instead
+                self._status("searching", query=query, note=f"{note}; searching rooms for {goal['target']}")
+                ok, note = self._search({**goal, "room_ids": goal["search_rooms"]})
             self._status("found" if ok else "failed", query=query, note=note,
                          seconds=round(time.monotonic() - t0))
         except Exception as e:  # noqa: BLE001
@@ -241,10 +245,13 @@ class Agent(Node):
         g = self._grid()
         rooms = {r["id"]: r for r in self.graph["rooms"]}
         clear = clearance_map(g, self.graph["objects"])
-        for rid in goal["room_ids"][:2]:
+        for rid in goal["room_ids"][:3]:
             r = rooms[rid]
+            if r.get("visited") is False:
+                self.get_logger().info(f"room {rid} {r['name']}: closed (never entered), skipping")
+                continue
             pose = room_pose(g, r, clear=clear)
-            if pose is None or r.get("visited") is False:
+            if pose is None:
                 continue
             self._markers(None, pose)
             self._status("driving", to=f"room {rid} {r['name']}", stand=[round(v, 2) for v in pose])

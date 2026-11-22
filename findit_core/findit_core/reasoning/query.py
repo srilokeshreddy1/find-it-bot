@@ -232,21 +232,38 @@ def resolve(query: str, graph: dict, llm=None, log=None) -> dict:
     """LLM first (if given), checked against the graph; the matcher if the LLM fails or disagrees badly."""
     rule = match(query, graph)
     if llm is None:
-        return rule
+        return _with_search(rule, graph)
     raw = llm.ask([], PROMPT.format(graph=graph_text(graph), query=query), max_new_tokens=160)
     goal = validate(_parse_json(raw), graph)
     if log:
         log(f"LLM: {raw.strip()[:300]}")
     if goal is None:
         rule["reason"] += " (LLM answer unusable)"
-        return rule
-    # the LLM picked objects whose class doesn't appear in the request while the matcher found the class
-    if goal["type"] == "object" and rule["type"] == "object":
-        objs = {o["id"]: o for o in objects(graph)}
+        return _with_search(rule, graph)
+    objs = {o["id"]: o for o in objects(graph)}
+    if rule["type"] == "object":
+        # the request names an object class: that class is the target, whatever word the LLM used
+        # (it said "desk" for "the screen on the desk"); its objects must be of that class and, if the
+        # request has a relation ("on the desk", "in the lounge"), satisfy it as the matcher found
         target = rule["target"]
         same = [i for i in goal["object_ids"] if norm_class(objs[i]["label"]) == target]
+        if "related to" in rule["reason"] or "in room" in rule["reason"]:
+            same = [i for i in same if i in set(rule["object_ids"])]
         if not same:
             rule["reason"] += " (LLM picked other objects)"
-            return rule
-        goal["object_ids"] = same
+            return _with_search(rule, graph)
+        goal.update(type="object", object_ids=same, target=target)
+    elif rule["type"] == "room" and rule["target"]:
+        # a room named after the activity exists ("meeting room"): rules first, the LLM's rooms after
+        goal.update(type="room", room_ids=list(dict.fromkeys(rule["room_ids"] + goal["room_ids"])),
+                    target=rule["target"], reason=f"{rule['reason']}; LLM: {goal['reason']}")
+    return _with_search(goal, graph)
+
+
+def _with_search(goal: dict, graph: dict) -> dict:
+    """Rooms to search if every candidate object fails the check on arrival (a guess like "cup" for
+    "coffee mug" that turns out wrong): the goal's rooms first, then the rest."""
+    word = goal["target"]
+    goal["search_rooms"] = list(dict.fromkeys(goal["room_ids"] + _search_rooms(word, graph))) \
+        if goal["type"] != "room" else goal["room_ids"]
     return goal

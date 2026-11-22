@@ -77,3 +77,17 @@ def test_approach_pose_and_room_pose():
     room = {"polygon": [[0.5, 0.5], [9.5, 0.5], [9.5, 3.5], [0.5, 3.5]], "centroid": [5, 2]}
     rx, ry, _ = room_pose(grid, room)
     assert 0.5 < ry < 3.5
+
+
+def test_llm_fixes_from_the_first_live_test():
+    # "the screen on the desk": LLM says target "desk" -> target stays "screen", only screens on desks
+    g = resolve("the monitor on the desk", GRAPH,
+                FakeLLM('{"type": "object", "object_ids": [4, 2], "room_ids": [1], "target": "desk"}'))
+    assert g["target"] == "screen" and g["object_ids"] == [2]
+    # meeting: the LLM picks another room -> the room named "meeting room" comes first
+    g = resolve("where would people have a meeting?", GRAPH,
+                FakeLLM('{"type": "room", "object_ids": [], "room_ids": [2], "target": "conference table"}'))
+    assert g["room_ids"][0] == 3 and g["type"] == "room"
+    # an object goal always carries rooms to search if the candidates fail on arrival
+    g = resolve("find a couch", GRAPH, FakeLLM('{"type": "object", "object_ids": [5], "room_ids": [2]}'))
+    assert g["search_rooms"][0] == 2

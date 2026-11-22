@@ -53,6 +53,10 @@ from .scene_graph_node import grid_from_msg
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
 VERIFY = ('Is there a {target} in this photo? Look carefully, it may be small or partly hidden. '
           'Answer with one word: yes or no.')
+# a "yes" is asked again, strictly: the 3B model calls a metal trash can a "cup" (first live test)
+CONFIRM = ('Look at this photo closely. Is there really a {target} in it? Answer no if it is something else '
+           'that looks similar, for example a trash can, bin, vase, bottle, lamp or a pot. '
+           'Answer with one word: yes or no.')
 
 
 class Agent(Node):
@@ -221,10 +225,13 @@ class Agent(Node):
         os.makedirs(self.photo_dir, exist_ok=True)
         self.n_photo += 1
         for name, img in self._photos(obj, tiles):
-            ans = self.vlm.ask([img], VERIFY.format(target=target), max_new_tokens=5).strip().lower()
-            img.save(os.path.join(self.photo_dir, f"{self.n_photo:03d}_{name.replace(' ', '_')}_{ans.strip('.')}.jpg"))
-            self.get_logger().info(f"  VLM ({name}): is there a {target}? -> {ans}  [{self.n_photo:03d}]")
+            ans = self.vlm.ask([img], VERIFY.format(target=target), max_new_tokens=5).strip().lower().strip(".")
             if ans.startswith("yes"):
+                ans2 = self.vlm.ask([img], CONFIRM.format(target=target), max_new_tokens=5).strip().lower().strip(".")
+                ans = "yes" if ans2.startswith("yes") else "yes-then-no"
+            img.save(os.path.join(self.photo_dir, f"{self.n_photo:03d}_{name.replace(' ', '_')}_{ans}.jpg"))
+            self.get_logger().info(f"  VLM ({name}): is there a {target}? -> {ans}  [{self.n_photo:03d}]")
+            if ans == "yes":
                 return True
         return False
 

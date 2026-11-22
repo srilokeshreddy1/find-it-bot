@@ -46,6 +46,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from findit_core.exploration.goals import (Occlusion, approach_poses, clearance_map, look_around, reachable_mask,
                                           room_pose, room_viewpoints)
 from findit_core.reasoning import resolve
+from findit_core.scene_graph.graph import add_structure_walls
 from findit_core.reasoning.query import norm_class
 
 from .ros_image import image_to_rgb
@@ -139,7 +140,14 @@ class Agent(Node):
             return None
 
     def _grid(self):
-        return grid_from_msg(self.grid_msg) if self.grid_msg is not None else None
+        """The LiDAR map plus the glass partitions / walls the cameras mapped (the LiDAR sees through
+        glass: a glass-walled closed room would look reachable)."""
+        if self.grid_msg is None:
+            return None
+        g = grid_from_msg(self.grid_msg)
+        if self.graph is not None:
+            g, _ = add_structure_walls(g, self.graph["objects"])
+        return g
 
     def _go(self, x, y, yaw) -> bool:
         if not self.nav.wait_for_server(timeout_sec=10.0):

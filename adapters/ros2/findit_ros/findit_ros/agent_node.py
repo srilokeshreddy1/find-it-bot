@@ -1,0 +1,311 @@
+"""Find-It agent: a text request -> a goal in the scene graph -> drive there -> check with the VLM.
+
+Run inside .venv-perception, next to mapping + Nav2 + perception + the scene graph node:
+    python -m findit_ros.agent_node --ros-args -p use_sim_time:=true
+Ask:
+    ros2 topic pub --once /findit/query std_msgs/String "data: 'the screen on the desk'"
+
+Per request:
+  1. resolve(): local VLM (4-bit) as the reasoner over the scene graph, checked against the graph;
+     rule-based matcher if it fails (use_llm:=false for the ablation)
+  2. object  -> for the best candidates: stand 0.6-1.5 m from it, facing it; on arrival ask the VLM
+                "is there a <target> in this photo?" (front + mast camera); yes = found, no = next candidate
+     room    -> drive to the most open spot of the room = done
+     search  -> the word is added to the detector's prompts; visit the likely rooms, look around (4 x 90 deg),
+                ask the VLM at each heading; also watch the 3D map for a new object with that label
+  3. status as JSON on /findit/agent/status; target + standing spot on /findit/agent/markers
+The VLM only runs while the robot stands still, so it shares the GPU's time with perception, not its
+memory budget beyond ~3 GB (Day 6 measurement: Isaac 5.3 GB + perception 3.7 GB + VLM 4-bit ~3 GB).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+
+import numpy as np
+import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import OccupancyGrid
+from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from sensor_msgs.msg import Image
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformListener
+from visualization_msgs.msg import Marker, MarkerArray
+
+from findit_core.exploration.goals import approach_poses, clearance_map, look_around, room_pose
+from findit_core.reasoning import resolve
+from findit_core.reasoning.query import norm_class
+
+from .ros_image import image_to_rgb
+from .scene_graph_node import grid_from_msg
+
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+VERIFY = ('Is there a {target} in this photo? Look carefully, it may be small or partly hidden. '
+          'Answer with one word: yes or no.')
+
+
+class Agent(Node):
+    def __init__(self):
+        super().__init__("findit_agent")
+        p = self.declare_parameter
+        self.frame = p("global_frame", "map").value
+        self.robot_frame = p("robot_frame", "base_link").value
+        self.use_llm = p("use_llm", True).value
+        self.verify = p("verify", True).value
+        self.max_candidates = p("max_candidates", 3).value
+        self.max_search_rooms = p("max_search_rooms", 4).value
+        self.nav_timeout = p("nav_timeout_s", 180.0).value
+        graph_file = p("scene_graph_file", "").value
+        cb = ReentrantCallbackGroup()
+
+        self.graph = json.load(open(graph_file)) if graph_file else None
+        self.grid_msg = None
+        self.live_objects = []
+        self.images = {}
+        self.create_subscription(String, "/findit/scene_graph", self._on_graph, LATCHED, callback_group=cb)
+        self.create_subscription(OccupancyGrid, p("map_topic", "/rtabmap/map").value,
+                                 lambda m: setattr(self, "grid_msg", m), 1, callback_group=cb)
+        self.create_subscription(String, "/findit/objects", self._on_objects, 2, callback_group=cb)
+        for name, topic in (("front", "/front_stereo_camera/left/image_raw"), ("mast", "/mast_camera/image_raw")):
+            self.create_subscription(Image, topic, lambda m, n=name: self.images.__setitem__(n, m), 2,
+                                     callback_group=cb)
+        self.create_subscription(String, "/findit/query", self._on_query, 5, callback_group=cb)
+        self.status_pub = self.create_publisher(String, "/findit/agent/status", LATCHED)
+        self.marker_pub = self.create_publisher(MarkerArray, "/findit/agent/markers", LATCHED)
+        self.prompt_pub = self.create_publisher(String, "/findit/perception/add_prompts", 5)
+        self.nav = ActionClient(self, NavigateToPose, "navigate_to_pose", callback_group=cb)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.busy = threading.Lock()
+
+        self.vlm = None
+        if self.use_llm or self.verify:
+            from findit_core.reasoning.vlm import VLM
+            self.get_logger().info("loading the VLM ...")
+            self.vlm = VLM(p("model", "Qwen/Qwen2.5-VL-3B-Instruct").value, four_bit=p("four_bit", True).value)
+            self.get_logger().info(f"VLM loaded in {self.vlm.load_s:.0f} s, {self.vlm.gpu_gib():.1f} GiB")
+        self.get_logger().info('ready: ros2 topic pub --once /findit/query std_msgs/String "data: \'a sofa\'"')
+
+    # ---------------------------------------------------------------------------------- inputs
+    def _on_graph(self, msg):
+        self.graph = json.loads(msg.data)
+
+    def _on_objects(self, msg):
+        self.live_objects = json.loads(msg.data).get("objects", [])
+
+    def _on_query(self, msg):
+        if not self.busy.acquire(blocking=False):
+            self._status("busy", query=msg.data, note="still working on the previous request")
+            return
+        threading.Thread(target=self._run, args=(msg.data,), daemon=True).start()
+
+    # ---------------------------------------------------------------------------------- helpers
+    def _status(self, state, **kw):
+        d = {"state": state, **kw}
+        self.status_pub.publish(String(data=json.dumps(d)))
+        self.get_logger().info(f"[{state}] " + ", ".join(f"{k}={v}" for k, v in kw.items()))
+
+    def _robot_xy(self):
+        try:
+            t = self.tf_buffer.lookup_transform(self.frame, self.robot_frame, Time())
+            return t.transform.translation.x, t.transform.translation.y
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _grid(self):
+        return grid_from_msg(self.grid_msg) if self.grid_msg is not None else None
+
+    def _go(self, x, y, yaw) -> bool:
+        if not self.nav.wait_for_server(timeout_sec=10.0):
+            self.get_logger().error("Nav2 navigate_to_pose not available")
+            return False
+        goal = NavigateToPose.Goal()
+        ps = PoseStamped()
+        ps.header.frame_id, ps.header.stamp = self.frame, self.get_clock().now().to_msg()
+        ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+        ps.pose.orientation.z, ps.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        goal.pose = ps
+        fut = self.nav.send_goal_async(goal)
+        t0 = time.monotonic()
+        while not fut.done():
+            time.sleep(0.05)
+        handle = fut.result()
+        if not handle.accepted:
+            return False
+        res = handle.get_result_async()
+        while not res.done():
+            if time.monotonic() - t0 > self.nav_timeout:
+                handle.cancel_goal_async()
+                return False
+            time.sleep(0.1)
+        return res.result().status == GoalStatus.STATUS_SUCCEEDED
+
+    def _photos(self):
+        from PIL import Image as PILImage
+        out = []
+        for name in ("front", "mast"):
+            m = self.images.get(name)
+            if m is not None:
+                out.append(PILImage.fromarray(image_to_rgb(m)).resize((640, 400)))
+        return out
+
+    def _sees(self, target) -> bool:
+        if not self.verify or self.vlm is None:
+            return True
+        time.sleep(1.0)                                    # let the cameras settle after stopping
+        for img in self._photos():
+            ans = self.vlm.ask([img], VERIFY.format(target=target), max_new_tokens=5).strip().lower()
+            self.get_logger().info(f"  VLM: is there a {target}? -> {ans}")
+            if ans.startswith("yes"):
+                return True
+        return False
+
+    def _markers(self, target_xyz=None, stand=None):
+        arr = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        arr.markers.append(clear)
+        for i, (xyz, mtype, rgba, scale) in enumerate(
+                [(target_xyz, Marker.SPHERE, (1.0, 0.2, 0.9, 0.9), 0.5),
+                 (stand, Marker.ARROW, (0.2, 0.9, 1.0, 0.9), 0.8)]):
+            if xyz is None:
+                continue
+            m = Marker()
+            m.header.frame_id, m.header.stamp = self.frame, self.get_clock().now().to_msg()
+            m.ns, m.id, m.type, m.action = "agent", i, mtype, Marker.ADD
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = float(xyz[0]), float(xyz[1]), \
+                float(xyz[2]) if mtype == Marker.SPHERE else 0.3
+            yaw = xyz[2] if mtype == Marker.ARROW else 0.0
+            m.pose.orientation.z, m.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+            m.scale.x = scale
+            m.scale.y = m.scale.z = scale if mtype == Marker.SPHERE else 0.15
+            m.color.r, m.color.g, m.color.b, m.color.a = rgba
+            arr.markers.append(m)
+        self.marker_pub.publish(arr)
+
+    # ---------------------------------------------------------------------------------- the request
+    def _run(self, query):
+        t0 = time.monotonic()
+        try:
+            if self.graph is None or self._grid() is None:
+                self._status("failed", query=query, note="no scene graph or map yet")
+                return
+            goal = resolve(query, self.graph, self.vlm if self.use_llm else None, log=self.get_logger().info)
+            self._status("planned", query=query, type=goal["type"], objects=goal["object_ids"][:5],
+                         rooms=goal["room_ids"][:5], target=goal["target"], source=goal["source"],
+                         reason=goal["reason"])
+            ok, note = {"object": self._object, "room": self._room, "search": self._search}[goal["type"]](goal)
+            self._status("found" if ok else "failed", query=query, note=note,
+                         seconds=round(time.monotonic() - t0))
+        except Exception as e:  # noqa: BLE001
+            self._status("failed", query=query, note=f"error: {e}")
+        finally:
+            self.busy.release()
+
+    def _object(self, goal, extra=()):
+        g = self._grid()
+        objs = {o["id"]: o for o in [*self.graph["objects"], *extra]}
+        clear = clearance_map(g, self.graph["objects"])
+        target = goal["target"] or objs[goal["object_ids"][0]]["label"]
+        for oid in goal["object_ids"][:self.max_candidates]:
+            o = objs[oid]
+            poses = approach_poses(g, o, robot_xy=self._robot_xy(), clear=clear, n=3)
+            if not poses:
+                self.get_logger().info(f"#{oid} {o['label']}: no free spot near it")
+                continue
+            for pose in poses[:2]:
+                self._markers(o["centroid"], pose)
+                self._status("driving", to=f"#{oid} {o['label']} in room {o.get('room')}",
+                             stand=[round(v, 2) for v in pose])
+                if self._go(*pose):
+                    if self._sees(target):
+                        return True, f"#{oid} {o['label']} in room {o.get('room')}, confirmed by the VLM"
+                    self.get_logger().info(f"#{oid}: the VLM doesn't see a {target}, next candidate")
+                    break
+        return False, f"none of {goal['object_ids'][:self.max_candidates]} confirmed"
+
+    def _room(self, goal):
+        g = self._grid()
+        rooms = {r["id"]: r for r in self.graph["rooms"]}
+        clear = clearance_map(g, self.graph["objects"])
+        for rid in goal["room_ids"][:2]:
+            r = rooms[rid]
+            pose = room_pose(g, r, clear=clear)
+            if pose is None or r.get("visited") is False:
+                continue
+            self._markers(None, pose)
+            self._status("driving", to=f"room {rid} {r['name']}", stand=[round(v, 2) for v in pose])
+            if self._go(*pose):
+                return True, f"in room {rid} {r['name']}"
+        return False, "could not reach the room"
+
+    def _search(self, goal):
+        target = goal["target"]
+        self.prompt_pub.publish(String(data=target))          # perception starts looking for it too
+        g = self._grid()
+        rooms = {r["id"]: r for r in self.graph["rooms"]}
+        clear = clearance_map(g, self.graph["objects"])
+        visited = 0
+        for rid in goal["room_ids"]:
+            r = rooms[rid]
+            if r.get("visited") is False:
+                continue
+            found = self._new_object(target)
+            if found:                       # perception has mapped one since the word was added: go to it
+                self._status("mapped", target=target, at=np.round(found["centroid"][:2], 1).tolist())
+                return self._object({**goal, "object_ids": [found["id"]]}, extra=[found])
+            pose = room_pose(g, r, clear=clear)
+            if pose is None:
+                continue
+            self._markers(None, pose)
+            self._status("searching", room=f"{rid} {r['name']}", target=target)
+            if not self._go(*pose):
+                continue
+            visited += 1
+            for view in look_around(*pose, n=4):
+                if view != pose and not self._go(*view):
+                    continue
+                if self._sees(target):
+                    return True, f"{target} seen in room {rid} {r['name']} (heading {math.degrees(view[2]):.0f} deg)"
+                found = self._new_object(target)
+                if found:
+                    self._status("mapped", target=target, at=np.round(found["centroid"][:2], 1).tolist())
+                    return self._object({**goal, "object_ids": [found["id"]]}, extra=[found])
+            if visited >= self.max_search_rooms:
+                break
+        return False, f"no {target} in {visited} rooms searched"
+
+    def _new_object(self, target):
+        for o in self.live_objects:
+            if o.get("kind", "object") == "object" and norm_class(o["label"]) == norm_class(target):
+                return o
+        return None
+
+
+def main():
+    rclpy.init()
+    node = Agent()
+    ex = MultiThreadedExecutor(num_threads=4)
+    ex.add_node(node)
+    try:
+        ex.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

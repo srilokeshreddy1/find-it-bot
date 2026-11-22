@@ -150,6 +150,8 @@ class PerceptionNode(Node):
             self.create_subscription(CameraInfo, info_t, lambda m, c=cam: setattr(c, "info", m), 2)
             self.cam_img_pubs[name] = self.create_publisher(Image, f"/findit/perception/{name}/image", 2)
             self.cams.append(cam)
+        # open vocabulary at run time: the agent adds words it is asked to find ("coffee mug")
+        self.create_subscription(String, "/findit/perception/add_prompts", self._on_add_prompts, 5)
         self.get_logger().info("cameras: " + ", ".join(f"{c.name} ({CAMERAS[c.name][0]})" for c in self.cams))
 
         self.worker = ThreadPoolExecutor(max_workers=1)
@@ -302,6 +304,12 @@ class PerceptionNode(Node):
         if self.save_objects_every and self.objects.n_frames % self.save_objects_every == 0:
             self.save_objects()
         return f" | map: {len(stable)} stable / {len(self.objects.objects)} objects ({ms:.0f} ms)"
+
+    def _on_add_prompts(self, msg):
+        new = [w.strip().lower() for w in msg.data.split(",") if w.strip() and w.strip().lower() not in self.prompts]
+        if new:
+            self.prompts += new
+            self.get_logger().info(f"added prompts {new} ({len(self.prompts)} in total)")
 
     def save_objects(self):
         if not self.map_objects or self.objects.n_frames == 0:

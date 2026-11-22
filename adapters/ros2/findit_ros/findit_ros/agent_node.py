@@ -103,6 +103,9 @@ class Agent(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.busy = threading.Lock()
         self.photo_dir = os.path.expanduser(p("photo_dir", "~/find-it-bot/data/agent").value)
+        # photo memory (keyframes saved while exploring): searched before driving
+        self.memory_dir = os.path.expanduser(p("keyframes", "").value)
+        self.memory, self.detector = None, None
         self.n_photo = 0
 
         self.vlm = None
@@ -360,9 +363,34 @@ class Agent(Node):
                 return True, f"in room {rid} {r['name']}"
         return False, "could not reach the room"
 
+    def _recall(self, goal):
+        """Look for the target in the photos taken while exploring; returns objects to drive to."""
+        if not self.memory_dir or self.vlm is None:
+            return []
+        from findit_core.reasoning.memory import load_keyframes, recall
+        if self.memory is None:
+            from findit_core.perception.pipeline import _Detector
+            self.memory = load_keyframes(self.memory_dir)
+            self.detector = _Detector("yoloworld:yolov8x-worldv2.pt", 0.05, 0.25, "cuda")
+            self.get_logger().info(f"photo memory: {len(self.memory)} keyframes from {self.memory_dir}")
+        rooms = {r["id"]: r for r in self.graph["rooms"]}
+        self._status("remembering", target=goal["target"], photos=len(self.memory))
+        return recall(goal["target"], self.memory, self.detector, self.vlm,
+                      rooms_first=[rooms[i] for i in goal["room_ids"] if i in rooms], log=self.get_logger().info)
+
     def _search(self, goal):
         target = goal["target"]
         self.prompt_pub.publish(String(data=target))          # perception starts looking for it too
+        # 1. photo memory: has the robot already seen one while exploring?
+        cands = self._recall(goal)
+        if cands:
+            self._status("remembered", target=target, n=len(cands),
+                         at=[[round(v, 1) for v in c["centroid"][:2]] for c in cands], photos=cands[0]["photos"][:3])
+            ok, note = self._object({**goal, "object_ids": [c["id"] for c in cands]}, extra=cands)
+            if ok:
+                return ok, note + " (found in the photo memory)"
+            self.get_logger().info(f"  photo memory leads didn't work out ({note}); searching rooms")
+        # 2. drive around the likely rooms and look
         g = self._grid()
         rooms = {r["id"]: r for r in self.graph["rooms"]}
         clear = clearance_map(g, self.graph["objects"])

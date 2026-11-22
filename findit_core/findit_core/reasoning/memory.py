@@ -55,27 +55,36 @@ def order_by_rooms(kfs, rooms: list[dict]):
     return first + [k for i, k in enumerate(kfs) if i not in seen]
 
 
-def box_to_3d(box, depth, K, T, max_depth: float = 8.0):
-    """Median depth of the box's middle -> 3D centre and a rough box in the world frame."""
+def box_to_3d(box, depth, K, T, max_depth: float = 8.0, min_z: float = 0.05, max_z: float = 2.5, stride: int = 2):
+    """3D centre and rough half-size of what is inside the box: every depth pixel back-projected to the
+    world, keeping points above the floor. A glossy floor mirrors objects, and the low front camera's
+    boxes take in the reflection: their middle lands on the floor (all front hits came out at z = 0)."""
     x0, y0, x1, y1 = [int(round(v)) for v in box]
     h, w = depth.shape
-    cx0, cx1 = int(x0 + 0.3 * (x1 - x0)), int(x1 - 0.3 * (x1 - x0)) + 1
-    cy0, cy1 = int(y0 + 0.3 * (y1 - y0)), int(y1 - 0.3 * (y1 - y0)) + 1
-    patch = depth[max(cy0, 0):min(cy1, h), max(cx0, 0):min(cx1, w)]
-    patch = patch[np.isfinite(patch) & (patch > 0.2) & (patch < max_depth)]
-    if not len(patch):
+    x0, x1, y0, y1 = max(x0, 0), min(x1, w), max(y0, 0), min(y1, h)
+    if x1 - x0 < 2 or y1 - y0 < 2:
         return None
-    d = float(np.median(patch))
-    u, v = (x0 + x1) / 2, (y0 + y1) / 2
+    vv, uu = np.mgrid[y0:y1:stride, x0:x1:stride]
+    d = depth[y0:y1:stride, x0:x1:stride]
+    ok = np.isfinite(d) & (d > 0.2) & (d < max_depth)
+    if ok.sum() < 5:
+        return None
     fx, fy, px, py = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
-    p_cam = np.array([(u - px) / fx * d, (v - py) / fy * d, d])
-    c = T[:3, :3] @ p_cam + T[:3, 3]
-    half = max((x1 - x0) / fx, (y1 - y0) / fy) * d / 2
-    return c, np.array([half, half, (y1 - y0) / fy * d / 2])
+    pc = np.stack([(uu[ok] - px) / fx * d[ok], (vv[ok] - py) / fy * d[ok], d[ok]], axis=1)
+    pw = pc @ T[:3, :3].T + T[:3, 3]
+    pw = pw[(pw[:, 2] > min_z) & (pw[:, 2] < max_z)]
+    if len(pw) < 5:
+        return None                                       # only floor (or ceiling) inside the box
+    # the object, not the wall behind it: the nearest third of the remaining points
+    dist = np.linalg.norm(pw - T[:3, 3], axis=1)
+    near = pw[dist <= np.percentile(dist, 35)]
+    c = np.median(near, axis=0)
+    half = np.clip((np.percentile(near, 90, axis=0) - np.percentile(near, 10, axis=0)) / 2, 0.05, 0.6)
+    return c, half
 
 
 def recall(target: str, kfs: list[dict], detector, vlm, rooms_first=(), stride: int = 1,
-           max_checks: int = 40, enough: int = 2, merge_m: float = 0.5, min_score: float = 0.10,
+           max_checks: int = 40, enough: int = 2, merge_m: float = 0.8, min_score: float = 0.10,
            known=(), known_m: float = 0.6, log=print) -> list[dict]:
     """Search the photo memory for `target`. detector: findit_core.perception.pipeline._Detector (YOLO-World);
     vlm: findit_core.reasoning.vlm.VLM. Stops after `enough` confirmed objects or `max_checks` VLM checks.

@@ -1,0 +1,79 @@
+"""Query resolution (matcher + LLM answer checking) and approach poses."""
+
+import math
+
+import numpy as np
+
+from findit_core.exploration.goals import approach_poses, room_pose
+from findit_core.reasoning import match, resolve, validate
+from findit_core.scene_graph import Grid
+
+
+def _o(i, label, c, room, size=(0.5, 0.5, 0.8)):
+    lo = [c[0] - size[0] / 2, c[1] - size[1] / 2, c[2] - size[2] / 2]
+    hi = [c[0] + size[0] / 2, c[1] + size[1] / 2, c[2] + size[2] / 2]
+    return {"id": i, "label": label, "kind": "object", "room": room, "centroid": list(c),
+            "bbox_min": lo, "bbox_max": hi, "n_views": 10, "best_score": 0.8}
+
+
+GRAPH = {
+    "rooms": [{"id": 1, "name": "open office", "visited": True, "area_m2": 50, "objects": [1, 2, 3, 4]},
+              {"id": 2, "name": "lounge", "visited": True, "area_m2": 30, "objects": [5, 6]},
+              {"id": 3, "name": "meeting room", "visited": True, "area_m2": 20, "objects": []}],
+    "objects": [_o(1, "desk", (1, 1, 0.4), 1, (1.6, 0.8, 0.75)), _o(2, "television", (1, 1, 1.0), 1),
+                _o(3, "chair", (1, 2, 0.4), 1), _o(4, "television", (5, 5, 1.0), 1),
+                _o(5, "sofa", (10, 1, 0.4), 2), _o(6, "potted plant", (11, 1, 0.5), 2),
+                {"id": 9, "label": "door", "kind": "structure", "room": 1, "centroid": [0, 0, 1]}],
+    "relations": [{"subject": 2, "relation": "on", "object": 1},
+                  {"subject": 1, "relation": "near", "object": 3}],
+}
+
+
+def test_tiers_without_llm():
+    assert match("find a couch", GRAPH)["object_ids"] == [5]
+    g = match("the monitor on the desk", GRAPH)
+    assert g["type"] == "object" and g["object_ids"] == [2]
+    assert match("the plant in the lounge", GRAPH)["object_ids"] == [6]
+    assert match("the chair next to the desk", GRAPH)["object_ids"] == [3]
+    g = match("where would people have a meeting?", GRAPH)
+    assert g["type"] == "room" and g["room_ids"] == [3]
+    g = match("find a coffee mug", GRAPH)
+    assert g["type"] == "search" and g["target"] == "coffee mug" and g["room_ids"]
+
+
+class FakeLLM:
+    def __init__(self, text):
+        self.text = text
+
+    def ask(self, images, prompt, max_new_tokens=0):
+        return self.text
+
+
+def test_llm_answer_is_checked():
+    ok = resolve("the screen on the desk", GRAPH,
+                 FakeLLM('{"type": "object", "object_ids": ["#2", 77], "room_ids": [], "target": "screen"}'))
+    assert ok["source"] == "llm" and ok["object_ids"] == [2]            # 77 does not exist
+    bad = resolve("find a sofa", GRAPH, FakeLLM('{"type": "object", "object_ids": [3]}'))
+    assert bad["source"] == "matcher" and bad["object_ids"] == [5]      # LLM picked a chair
+    junk = resolve("find a sofa", GRAPH, FakeLLM("I think the sofa is in the lounge."))
+    assert junk["source"] == "matcher"
+    s = resolve("find a coffee mug", GRAPH,
+                FakeLLM('{"type": "search", "object_ids": [], "room_ids": ["R2", 1], "target": "mug"}'))
+    assert s["type"] == "search" and s["room_ids"] == [2, 1]
+    assert validate({"type": "room", "room_ids": [99]}, GRAPH) is None
+
+
+def test_approach_pose_and_room_pose():
+    g = np.full((200, 200), 0, np.int8)                 # 10 x 10 m, all free, walls around
+    g[:3, :], g[-3:, :], g[:, :3], g[:, -3:] = 100, 100, 100, 100
+    grid = Grid(g, np.zeros(2), 0.05)
+    obj = _o(1, "sofa", (5, 5, 0.4), 1, (2.0, 0.9, 0.8))
+    g[int(4.55 / 0.05):int(5.45 / 0.05), int(4 / 0.05):int(6 / 0.05)] = 100   # the sofa is an obstacle
+    poses = approach_poses(Grid(g, np.zeros(2), 0.05), obj, robot_xy=(5, 1))
+    assert poses
+    x, y, yaw = poses[0]
+    assert y < 4.55 and 0.6 <= 4.55 - y <= 1.6                       # in front of it, on the robot's side
+    assert abs(math.atan2(5 - y, 5 - x) - yaw) < 1e-6
+    room = {"polygon": [[0.5, 0.5], [9.5, 0.5], [9.5, 3.5], [0.5, 3.5]], "centroid": [5, 2]}
+    rx, ry, _ = room_pose(grid, room)
+    assert 0.5 < ry < 3.5

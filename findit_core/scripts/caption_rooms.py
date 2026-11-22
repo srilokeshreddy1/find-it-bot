@@ -27,6 +27,8 @@ from collections import Counter
 import cv2
 import numpy as np
 
+from findit_core.reasoning.vlm import VLM
+
 STRUCTURE = {"door", "elevator door", "wall", "window", "glass partition"}
 
 ROOM_TYPES = ["open office", "private office", "meeting room", "corridor", "lobby", "reception", "lounge",
@@ -152,36 +154,13 @@ def parse(text: str) -> dict:
     return {"room_type": text.strip().split("\n")[0][:40].lower(), "description": text.strip()}
 
 
-class VLM:
-    def __init__(self, model_id: str):
-        import torch
-        from transformers import AutoProcessor
-        try:
-            from transformers import AutoModelForImageTextToText as Auto
-        except ImportError:                                  # older transformers
-            from transformers import Qwen2_5_VLForConditionalGeneration as Auto
-        self.torch = torch
-        self.proc = AutoProcessor.from_pretrained(model_id)
-        try:                                                 # transformers >= 4.56 calls it dtype
-            self.model = Auto.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cuda").eval()
-        except TypeError:
-            self.model = Auto.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="cuda").eval()
-
-    def ask(self, images, prompt: str, max_new_tokens: int = 120) -> str:
-        msgs = [{"role": "user", "content": [*({"type": "image"} for _ in images), {"type": "text", "text": prompt}]}]
-        text = self.proc.apply_chat_template(msgs, add_generation_prompt=True)
-        inputs = self.proc(text=[text], images=images, return_tensors="pt").to("cuda")
-        with self.torch.no_grad():
-            out = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-        return self.proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("scene_graph")
     ap.add_argument("keyframes")
     ap.add_argument("--model", default="Qwen/Qwen2.5-VL-3B-Instruct")
     ap.add_argument("--views", type=int, default=4, help="images per room")
+    ap.add_argument("--4bit", dest="four_bit", action="store_true", help="4-bit model (~3 GB instead of ~7 GB)")
     ap.add_argument("--out", help="output scene graph (default: overwrite the input)")
     a = ap.parse_args()
 
@@ -192,7 +171,7 @@ def main():
     sheets = os.path.join(os.path.dirname(a.scene_graph), "rooms")
     os.makedirs(sheets, exist_ok=True)
     t0 = time.perf_counter()
-    vlm = VLM(a.model)
+    vlm = VLM(a.model, four_bit=a.four_bit)
     print(f"{a.model} loaded in {time.perf_counter() - t0:.0f} s, "
           f"{vlm.torch.cuda.max_memory_allocated() / 2 ** 30:.1f} GiB")
 

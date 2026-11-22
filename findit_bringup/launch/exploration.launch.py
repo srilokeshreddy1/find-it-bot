@@ -65,6 +65,8 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="true"),
         DeclareLaunchArgument("explore", default_value="true"),
+        DeclareLaunchArgument("localization", default_value="false",
+                              description="true: reuse the saved RTAB-Map database instead of mapping from scratch"),
         DeclareLaunchArgument("custom_bt", default_value="true",
                               description="Find-It behaviour tree (keep path while valid, back up first)"),
         DeclareLaunchArgument("perception", default_value="false",
@@ -72,7 +74,7 @@ def generate_launch_description():
         DeclareLaunchArgument("cameras", default_value="front,mast"),
         DeclareLaunchArgument("save_dir", default_value="", description="save keyframes here (optional)"),
         DeclareLaunchArgument("perception_python", default_value="~/find-it-bot/.venv-perception/bin/python"),
-        _include("mapping.launch.py", use_sim_time=use_sim_time),
+        _include("mapping.launch.py", use_sim_time=use_sim_time, localization=LaunchConfiguration("localization")),
         # give RTAB-Map a few seconds to publish the first map and map->odom TF
         TimerAction(period=5.0, actions=[_include("nav2.launch.py", use_sim_time=use_sim_time,
                                                   custom_bt=LaunchConfiguration("custom_bt"))]),

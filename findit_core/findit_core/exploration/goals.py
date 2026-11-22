@@ -16,12 +16,16 @@ import numpy as np
 from findit_core.scene_graph.rooms import Grid
 
 
-def clearance_map(g: Grid, objects=(), max_bottom_m: float = 1.0) -> np.ndarray:
+def clearance_map(g: Grid, objects=(), max_bottom_m: float = 1.0, max_box_m2: float = 2.5) -> np.ndarray:
     """Metres to the nearest occupied or unknown cell. Mapped objects that reach below max_bottom_m are
-    obstacles too: the LiDAR scans under desk tops, so the 2D map shows the space under a desk as free."""
+    obstacles too: the LiDAR scans under desk tops, so the 2D map shows the space under a desk as free.
+    Only boxes up to max_box_m2: the axis-aligned box of a curved reception counter or a row of desks
+    covers the free space inside or between them (the LiDAR map has their real outline)."""
     free = (g.grid == 0).astype(np.uint8)
     for o in objects:
         if o.get("kind", "object") != "object" or "bbox_min" not in o or o["bbox_min"][2] > max_bottom_m:
+            continue
+        if (o["bbox_max"][0] - o["bbox_min"][0]) * (o["bbox_max"][1] - o["bbox_min"][1]) > max_box_m2:
             continue
         r0, c0 = g.to_cell([o["bbox_min"][:2]])
         r1, c1 = g.to_cell([o["bbox_max"][:2]])
@@ -30,9 +34,11 @@ def clearance_map(g: Grid, objects=(), max_bottom_m: float = 1.0) -> np.ndarray:
 
 
 def approach_poses(g: Grid, obj: dict, robot_xy=None, clearance: float = 0.45, standoff=(0.6, 1.5),
-                   n: int = 5, clear=None) -> list[tuple[float, float, float]]:
+                   n: int = 5, clear=None, occ: "Occlusion | None" = None, with_views: bool = False):
     """Up to n (x, y, yaw) standing spots around the object's box, best first: enough clearance for the
-    robot, inside the standoff band from the box, nearest the robot (or the object) first."""
+    robot, inside the standoff band from the box, nearest the robot (or the object) first.
+    With occ: spots from which a camera sees the target come first (a cup behind a counter's front
+    panel is invisible from the front); with_views also returns the cameras that would see it."""
     clear = clearance_map(g) if clear is None else clear
     lo, hi = np.asarray(obj["bbox_min"], float), np.asarray(obj["bbox_max"], float)
     c = np.asarray(obj["centroid"], float)[:2]
@@ -56,13 +62,84 @@ def approach_poses(g: Grid, obj: dict, robot_xy=None, clearance: float = 0.45, s
         return []
     ref = np.asarray(robot_xy, float) if robot_xy is not None else c
     cost = np.hypot(*(xy - ref).T) + 2.0 * d          # close to the robot, but also close to the object
-    out = []
+    seen, blind = [], []
     for i in np.argsort(cost):
         x, y = xy[i]
-        if all(math.hypot(x - a, y - b) > 0.5 for a, b, _ in out):
-            out.append((float(x), float(y), math.atan2(c[1] - y, c[0] - x)))
-        if len(out) == n:
+        pose = (float(x), float(y), math.atan2(c[1] - y, c[0] - x))
+        if any(math.hypot(x - a[0], y - a[1]) <= 0.5 for a, _ in seen + blind):
+            continue
+        views = visible_from(occ, pose, obj) if occ is not None else ["?"]
+        (seen if views else blind).append((pose, views))
+        if len(seen) >= n or (len(seen) + len(blind) > 60):
             break
+    ranked = (seen + blind)[:n]
+    return ranked if with_views else [p for p, _ in ranked]
+
+
+# cameras: height above the floor, pitch (down positive), vertical field of view (Nova Carter + mast, Day 4)
+CAMERAS = {"mast": (1.30, 20.0, 64.0), "front": (0.35, 0.0, 64.0)}
+
+
+class Occlusion:
+    """What blocks a camera's line of sight, as height intervals per map cell:
+    walls (occupied cells not explained by an object) 0-2.5 m; an object's [bottom, top] on its occupied
+    cells (the LiDAR outline of a counter) or over its whole box if it is small (a monitor on a desk)."""
+
+    def __init__(self, g: Grid, objects=(), wall_h: float = 2.5, small_m2: float = 1.0):
+        self.g = g
+        occ = g.grid > 50
+        self.lo = np.where(occ, 0.0, np.inf).astype(np.float32)
+        self.hi = np.where(occ, wall_h, -np.inf).astype(np.float32)
+        self.ids = np.full(g.grid.shape, -1, np.int64)
+        owned = np.zeros(g.grid.shape, bool)           # occupied cells already explained by an object
+        for o in objects:
+            if o.get("kind", "object") != "object" or "bbox_min" not in o:
+                continue
+            lo, hi = o["bbox_min"], o["bbox_max"]
+            r0, c0 = g.to_cell([lo[:2]])
+            r1, c1 = g.to_cell([hi[:2]])
+            sl = (slice(max(int(r0[0]), 0), int(r1[0]) + 1), slice(max(int(c0[0]), 0), int(c1[0]) + 1))
+            small = (hi[0] - lo[0]) * (hi[1] - lo[1]) <= small_m2
+            cells = np.ones_like(occ[sl]) if small else occ[sl]
+            fresh = cells & occ[sl] & ~owned[sl]        # a "wall" cell that is really this object: replace
+            more = cells & ~fresh                       # otherwise widen the interval
+            L, H = self.lo[sl], self.hi[sl]
+            L[fresh], H[fresh] = lo[2], hi[2]
+            L[more], H[more] = np.minimum(L[more], lo[2]), np.maximum(H[more], hi[2])
+            owned[sl] |= cells & occ[sl]
+            self.ids[sl][cells] = o["id"]
+
+    def clear(self, a, b, ignore_id=None, skip_end_m: float = 0.15, step: float = 0.04) -> bool:
+        """Is the straight line from a (x, y, z) to b free? The last skip_end_m (the target itself) is ignored."""
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        L = float(np.linalg.norm(b - a))
+        n = max(int((L - skip_end_m) / step), 1)
+        t = np.linspace(0, max(L - skip_end_m, 0) / L, n)
+        pts = a + (b - a) * t[:, None]
+        r, c = self.g.to_cell(pts[:, :2])
+        inside = (r >= 0) & (r < self.lo.shape[0]) & (c >= 0) & (c < self.lo.shape[1])
+        r, c, z = r[inside], c[inside], pts[inside, 2]
+        hit = (z >= self.lo[r, c]) & (z <= self.hi[r, c])
+        if ignore_id is not None:
+            hit &= self.ids[r, c] != ignore_id
+        return not hit.any()
+
+
+def visible_from(occ: Occlusion, pose, obj, cameras=CAMERAS) -> list[str]:
+    """Cameras that would see the target's top from this standing spot (facing it): inside the vertical
+    field of view and with a free line of sight."""
+    x, y, yaw = pose
+    lo, hi = np.asarray(obj["bbox_min"], float), np.asarray(obj["bbox_max"], float)
+    target = np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, max(hi[2] - 0.03, lo[2])])
+    out = []
+    for name, (h, pitch, vfov) in cameras.items():
+        cam = np.array([x + 0.1 * math.cos(yaw), y + 0.1 * math.sin(yaw), h])
+        d = target - cam
+        elev = math.degrees(math.atan2(d[2], math.hypot(d[0], d[1])))
+        if not (-pitch - vfov / 2 <= elev <= -pitch + vfov / 2):
+            continue
+        if occ.clear(cam, target, ignore_id=obj.get("id")):
+            out.append(name)
     return out
 
 

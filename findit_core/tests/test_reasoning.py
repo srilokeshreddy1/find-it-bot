@@ -102,3 +102,25 @@ def test_room_viewpoints_spread_over_the_room():
     assert len(pts) == 4
     xs = sorted(p[0] for p in pts)
     assert xs[-1] - xs[0] > 8                           # spread along the room, not all in the middle
+
+
+def test_cup_behind_a_counter_is_seen_from_the_open_side():
+    from findit_core.exploration.goals import Occlusion, approach_poses, visible_from
+    g = np.full((200, 200), 0, np.int8)                 # 10 x 10 m
+    g[:3, :], g[-3:, :], g[:, :3], g[:, -3:] = 100, 100, 100, 100
+    # U-shaped counter (LiDAR outline): front panel along y = 4 (x 3..7), sides x = 3 and x = 7 up to y = 6,
+    # open at the back (y = 6)
+    g[80:82, 60:140] = 100
+    g[80:120, 60:62] = 100
+    g[80:120, 138:140] = 100
+    grid = Grid(g, np.zeros(2), 0.05)
+    counter = {"id": 1, "label": "desk", "kind": "object", "centroid": [5, 5, 0.55],
+               "bbox_min": [3, 4, 0.0], "bbox_max": [7, 6, 1.15]}
+    cup = {"id": 2, "label": "cup", "kind": "object", "centroid": [5, 4.5, 0.8],
+           "bbox_min": [4.95, 4.45, 0.75], "bbox_max": [5.05, 4.55, 0.85]}
+    occ = Occlusion(grid, [counter, cup])
+    assert visible_from(occ, (5, 3.0, math.pi / 2), cup) == []           # in front of the panel: blocked
+    assert "mast" in visible_from(occ, (5, 5.6, -math.pi / 2), cup)     # inside, behind the counter: seen
+    poses = approach_poses(grid, cup, robot_xy=(5, 1), occ=occ, with_views=True, standoff=(0.6, 1.5))
+    (x, y, _), views = poses[0]
+    assert views and y > 4.1                                             # the first choice sees the cup

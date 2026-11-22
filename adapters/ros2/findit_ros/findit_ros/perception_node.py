@@ -311,6 +311,7 @@ class PerceptionNode(Node):
             self.prompts += new
             for w in new:       # a searched-for word: one sighting is enough to report it (the agent checks it)
                 self.objects.label_gates[w] = (1, 0.2)
+                self.objects.label_min_points[w] = 5
             self.get_logger().info(f"added prompts {new} ({len(self.prompts)} in total)")
 
     def save_objects(self):

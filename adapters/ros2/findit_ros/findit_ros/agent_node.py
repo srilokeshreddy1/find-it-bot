@@ -43,8 +43,8 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from findit_core.exploration.goals import (Occlusion, approach_poses, clearance_map, look_around, room_pose,
-                                          room_viewpoints)
+from findit_core.exploration.goals import (Occlusion, approach_poses, clearance_map, look_around, reachable_mask,
+                                          room_pose, room_viewpoints)
 from findit_core.reasoning import resolve
 from findit_core.reasoning.query import norm_class
 
@@ -288,12 +288,19 @@ class Agent(Node):
         clear = clearance_map(g, self.graph["objects"])
         target = goal["target"] or objs[goal["object_ids"][0]]["label"]
         occ = Occlusion(g, list(objs.values()))
+        robot = self._robot_xy()
+        reach = reachable_mask(g, robot, clear=clear) if robot else None
+        retry = None
+        unreachable = []
         for oid in goal["object_ids"][:self.max_candidates]:
             o = objs[oid]
-            ranked = approach_poses(g, o, robot_xy=self._robot_xy(), clear=clear, n=3, occ=occ, with_views=True)
+            ranked = approach_poses(g, o, robot_xy=robot, clear=clear, n=3, occ=occ, with_views=True, reach=reach)
             if not ranked:
-                self.get_logger().info(f"#{oid} {o['label']}: no free spot near it")
+                # nothing connected to the robot near it: a closed room (seen through glass) or a dead end
+                self.get_logger().info(f"#{oid} {o['label']}: no reachable spot near it (closed room?), skipping")
+                unreachable.append(oid)
                 continue
+            retry = retry or (o, ranked[0][0])
             if not ranked[0][1]:
                 self.get_logger().info(f"#{oid} {o['label']}: no reachable spot with a clear view of it "
                                        "(hidden behind something); trying the nearest spots anyway")
@@ -316,6 +323,15 @@ class Agent(Node):
                 self.get_logger().info(f"#{oid}: the VLM doesn't see a {target} from here")
                 if views and reached:          # a clear view and still no: the object isn't what we look for
                     break
+        if retry is not None:
+            # the robot may have been stuck and freed itself since (seen live): one more try at the best spot
+            o, pose = retry
+            self.get_logger().info(f"  one more try at the best spot for #{o['id']}")
+            time.sleep(3.0)
+            if self._go(*pose) and self._sees(target, o):
+                return True, f"#{o['id']} {o['label']} in room {o.get('room')}, confirmed by the VLM (second try)"
+        if unreachable and len(unreachable) == len(goal["object_ids"][:self.max_candidates]):
+            return False, f"{target} seen at {unreachable} but no way to get there (closed room)"
         return False, f"none of {goal['object_ids'][:self.max_candidates]} confirmed"
 
     def _room(self, goal):

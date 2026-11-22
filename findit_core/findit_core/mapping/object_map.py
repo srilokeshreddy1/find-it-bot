@@ -95,6 +95,8 @@ class ObjectMap:
         self.structure_labels = set(structure_labels)
         # stricter stable rule for noisy labels: {label: (min_views, min_score)}
         self.label_gates = dict(label_gates or {})
+        # fewer points for small things the robot is searching for (a vase 3 m away: a handful of 5 cm voxels)
+        self.label_min_points: dict[str, int] = {}
         self.text_labels: list[str] = []        # CLIP second opinion: label vocabulary ...
         self.text_feats: np.ndarray | None = None   # ... and its L2-normalised text embeddings
         self.clip_weight = 0.0                   # 0 = detector votes only, 1 = CLIP only
@@ -119,12 +121,13 @@ class ObjectMap:
             pts = g.backproject(depth, det.mask, K, T_world_cam, self.stride, self.erode_px,
                                 self.min_depth, self.max_depth)
             n_raw = len(pts)
+            min_pts = self.label_min_points.get(det.label, self.min_points)
             pts = pts[(pts[:, 2] >= self.min_z) & (pts[:, 2] <= self.max_z)]
-            if n_raw >= self.min_points and len(pts) < self.min_points:
+            if n_raw >= min_pts and len(pts) < min_pts:
                 self.stats["outside_height_band"] += 1
                 continue
             pts = g.largest_cluster(g.voxel_downsample(pts, self.voxel), self.cluster_voxel)
-            if len(pts) < self.min_points:
+            if len(pts) < min_pts:
                 self.stats["too_few_points"] += 1
                 continue
             if np.max(pts.max(axis=0) - pts.min(axis=0)) > self.max_extent:

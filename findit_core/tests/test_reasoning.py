@@ -124,3 +124,16 @@ def test_cup_behind_a_counter_is_seen_from_the_open_side():
     poses = approach_poses(grid, cup, robot_xy=(5, 1), occ=occ, with_views=True, standoff=(0.6, 1.5))
     (x, y, _), views = poses[0]
     assert views and y > 4.1                                             # the first choice sees the cup
+
+
+def test_closed_room_is_not_reachable():
+    from findit_core.exploration.goals import approach_poses, clearance_map, reachable_mask
+    g = np.full((200, 200), 0, np.int8)
+    g[:3, :], g[-3:, :], g[:, :3], g[:, -3:] = 100, 100, 100, 100
+    g[:, 100:103] = 100                                  # a wall with no door: right half is closed
+    grid = Grid(g, np.zeros(2), 0.05)
+    clear = clearance_map(grid)
+    reach = reachable_mask(grid, (2, 5), clear=clear)
+    vase = _o(1, "vase", (8, 5, 0.9), None, (0.2, 0.2, 0.3))
+    assert approach_poses(grid, vase, robot_xy=(2, 5), clear=clear, reach=reach) == []
+    assert approach_poses(grid, vase, robot_xy=(2, 5), clear=clear)                       # without the check: spots

@@ -38,7 +38,8 @@ def clearance_map(g: Grid, objects=(), max_bottom_m: float = 1.0, max_box_m2: fl
 
 
 def approach_poses(g: Grid, obj: dict, robot_xy=None, clearance: float = 0.45, standoff=(0.6, 1.5),
-                   n: int = 5, clear=None, occ: "Occlusion | None" = None, with_views: bool = False):
+                   n: int = 5, clear=None, occ: "Occlusion | None" = None, with_views: bool = False,
+                   reach=None):
     """Up to n (x, y, yaw) standing spots around the object's box, best first: enough clearance for the
     robot, inside the standoff band from the box, nearest the robot (or the object) first.
     With occ: spots from which a camera sees the target come first (a cup behind a counter's front
@@ -55,6 +56,8 @@ def approach_poses(g: Grid, obj: dict, robot_xy=None, clearance: float = 0.45, s
         return []
     rr, cc = np.mgrid[r0:r1, c0:c1]
     ok = clear[r0:r1, c0:c1] >= clearance
+    if reach is not None:                               # only spots the robot can actually drive to
+        ok &= reach[r0:r1, c0:c1]
     xy = g.to_world(rr[ok], cc[ok])
     if not len(xy):
         return []
@@ -193,3 +196,22 @@ def room_viewpoints(g: Grid, room: dict, clear=None, spacing: float = 4.0, clear
         d = np.minimum(d, np.hypot(*(xy - xy[i]).T))
     cx, cy = room["centroid"]
     return [(float(xy[i][0]), float(xy[i][1]), math.atan2(cy - xy[i][1], cx - xy[i][0])) for i in chosen]
+
+
+def reachable_mask(g: Grid, robot_xy, clear=None, min_clear: float = 0.35) -> np.ndarray | None:
+    """Cells the robot can drive to from where it is: the connected free space (clearance >= min_clear)
+    around the robot. A closed room seen through glass is not in it."""
+    clear = clearance_map(g) if clear is None else clear
+    free = (clear >= min_clear).astype(np.uint8)
+    r, c = g.to_cell([robot_xy])
+    r, c = int(r[0]), int(c[0])
+    if not (0 <= r < free.shape[0] and 0 <= c < free.shape[1]):
+        return None
+    if not free[r, c]:                                  # the robot stands close to something: nearest free cell
+        rr, cc = np.nonzero(free)
+        if not len(rr):
+            return None
+        k = int(np.argmin((rr - r) ** 2 + (cc - c) ** 2))
+        r, c = int(rr[k]), int(cc[k])
+    _, lab = cv2.connectedComponents(free, connectivity=8)
+    return lab == lab[r, c]

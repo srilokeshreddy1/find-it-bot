@@ -25,10 +25,14 @@ def clearance_map(g: Grid, objects=(), max_bottom_m: float = 1.0, max_box_m2: fl
     for o in objects:
         if o.get("kind", "object") != "object" or "bbox_min" not in o or o["bbox_min"][2] > max_bottom_m:
             continue
-        if (o["bbox_max"][0] - o["bbox_min"][0]) * (o["bbox_max"][1] - o["bbox_min"][1]) > max_box_m2:
-            continue
         r0, c0 = g.to_cell([o["bbox_min"][:2]])
         r1, c1 = g.to_cell([o["bbox_max"][:2]])
+        if (o["bbox_max"][0] - o["bbox_min"][0]) * (o["bbox_max"][1] - o["bbox_min"][1]) > max_box_m2:
+            # big box: if the LiDAR saw its outline (a counter's solid front panel), the map already has
+            # it and the inside may be free; if not (desks: the LiDAR only hits legs), block the whole box
+            sub = g.grid[max(int(r0[0]), 0):int(r1[0]) + 1, max(int(c0[0]), 0):int(c1[0]) + 1] > 50
+            if sub.size and np.concatenate([sub[0], sub[-1], sub[:, 0], sub[:, -1]]).mean() > 0.3:
+                continue
         cv2.rectangle(free, (int(c0[0]), int(r0[0])), (int(c1[0]), int(r1[0])), 0, -1)
     return cv2.distanceTransform(free, cv2.DIST_L2, 5) * g.resolution
 

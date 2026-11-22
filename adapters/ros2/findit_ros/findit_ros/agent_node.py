@@ -301,12 +301,21 @@ class Agent(Node):
                 self._markers(o["centroid"], pose)
                 self._status("driving", to=f"#{oid} {o['label']} in room {o.get('room')}",
                              stand=[round(v, 2) for v in pose], sees_it=views or "no camera")
-                if self._go(*pose):
-                    if self._sees(target, o):
-                        return True, f"#{oid} {o['label']} in room {o.get('room')}, confirmed by the VLM"
-                    self.get_logger().info(f"#{oid}: the VLM doesn't see a {target} from here")
-                    if views:                  # a clear view and still no: the object isn't what we look for
-                        break
+                reached = self._go(*pose)
+                if not reached:
+                    # Nav2 couldn't get there (tight spot, goal in the inflated costmap): if the robot is
+                    # close anyway, look from where it is; the close-up crop works from a few metres
+                    here = self._robot_xy()
+                    dist = math.dist(here, o["centroid"][:2]) if here else 99.0
+                    self.get_logger().info(f"  couldn't reach that spot (robot {dist:.1f} m from the object)")
+                    if dist > 3.5:
+                        continue
+                if self._sees(target, o):
+                    how = "" if reached else " (from where the robot stopped)"
+                    return True, f"#{oid} {o['label']} in room {o.get('room')}, confirmed by the VLM{how}"
+                self.get_logger().info(f"#{oid}: the VLM doesn't see a {target} from here")
+                if views and reached:          # a clear view and still no: the object isn't what we look for
+                    break
         return False, f"none of {goal['object_ids'][:self.max_candidates]} confirmed"
 
     def _room(self, goal):

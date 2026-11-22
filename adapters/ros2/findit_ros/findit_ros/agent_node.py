@@ -354,8 +354,17 @@ class Agent(Node):
                     if view != pose and not self._go(*view):
                         continue
                     if self._sees(target, tiles=True):
-                        return True, (f"{target} seen in room {rid} {r['name']} from ({pose[0]:.1f}, {pose[1]:.1f}), "
-                                      f"heading {math.degrees(view[2]):.0f} deg")
+                        # a yes from afar is only a lead: the detector (which now knows the word) has to
+                        # place it in the 3D map, then it is checked up close (the 3B VLM sees cups in
+                        # building models and bins)
+                        found = self._wait_for_detection(target, pose)
+                        if found:
+                            self._status("lead", target=target, at=np.round(found["centroid"][:2], 1).tolist())
+                            ok, note = self._object({**goal, "object_ids": [found["id"]]}, extra=[found])
+                            if ok:
+                                return ok, note
+                        else:
+                            self.get_logger().info("  VLM yes, but the detector doesn't find it: ignored")
                     found = self._new_object(target)
                     if found:
                         self._status("mapped", target=target, at=np.round(found["centroid"][:2], 1).tolist())
@@ -365,11 +374,28 @@ class Agent(Node):
                 break
         return False, f"no {target} in {visited} rooms searched"
 
-    def _new_object(self, target):
-        for o in self.live_objects:
-            if o.get("kind", "object") == "object" and norm_class(o["label"]) == norm_class(target):
-                return o
+    def _wait_for_detection(self, target, pose, wait_s: float = 8.0):
+        """After a VLM yes: turn a little left and right (new keyframes for the detector) and wait for a
+        mapped object with the target's label within 8 m."""
+        x, y, yaw = pose
+        t0 = time.monotonic()
+        for dyaw in (0.0, 0.3, -0.3):
+            if dyaw:
+                self._go(x, y, yaw + dyaw)
+            while time.monotonic() - t0 < wait_s * (1 + abs(dyaw) * 3):
+                o = self._new_object(target, near=(x, y), max_m=8.0)
+                if o:
+                    return o
+                time.sleep(0.5)
         return None
+
+    def _new_object(self, target, near=None, max_m=None):
+        hits = [o for o in self.live_objects
+                if o.get("kind", "object") == "object" and norm_class(o["label"]) == norm_class(target)]
+        if near is not None:
+            hits = [o for o in hits if math.dist(o["centroid"][:2], near) <= (max_m or 1e9)]
+            hits.sort(key=lambda o: math.dist(o["centroid"][:2], near))
+        return hits[0] if hits else None
 
 
 def main():

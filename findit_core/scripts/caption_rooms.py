@@ -228,6 +228,12 @@ def main():
                       f"room {r['id']}: {r['name']} ({how})")
         vt = ", ".join(f"{k} {v}" for k, v in votes.most_common())
         print(f"{r['id']:3d} {r['name_rules']:14s} -> {r['name']:16s} {how:7s} [{vt}]  {r['caption']}")
+    # names a person corrected (name_room.py) win over the VLM
+    from findit_core.scene_graph.graph import apply_name_overrides
+    names_file = os.path.join(os.path.dirname(a.scene_graph), "room_names.json")
+    if os.path.exists(names_file):
+        n = apply_name_overrides(graph, json.load(open(names_file)))
+        print(f"{n} room names corrected by hand ({names_file})")
     out = a.out or a.scene_graph
     with open(out, "w") as f:
         json.dump(graph, f, indent=1)

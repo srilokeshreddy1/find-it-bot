@@ -181,3 +181,18 @@ def build_scene_graph(g: Grid, objects_json: dict, structure_walls: bool = True,
                   "relations": dict(Counter(r["relation"] for r in rels))},
     }
     return graph, seg
+
+
+def apply_name_overrides(graph: dict, overrides: list[dict]) -> int:
+    """Names a person gave (name_source "user"), stored by position so they survive a rebuild with
+    new room ids: [{"xy": [x, y], "name": "open office"}]. The room containing the point gets the name."""
+    import cv2
+    n = 0
+    for ov in overrides:
+        for r in graph["rooms"]:
+            poly = np.asarray(r["polygon"], np.float32)
+            if len(poly) >= 3 and cv2.pointPolygonTest(poly, tuple(map(float, ov["xy"])), False) >= 0:
+                r["name"], r["name_source"] = ov["name"], "user"
+                n += 1
+                break
+    return n

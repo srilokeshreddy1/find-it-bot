@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-LOOKALIKES = ["trash can", "potted plant", "lamp", "bottle", "cup", "chair"]
+LOOKALIKES = ["trash can", "potted plant", "plant pot", "flower pot", "lamp", "bottle", "cup", "chair"]
 ASK = 'Is this a {target}? Answer with one word: yes or no.'
 STRICT = ('Look closely. Is this really a {target}, not something similar such as a trash can, bin, lamp, '
           'bottle, pot or a decoration? Answer with one word: yes or no.')
@@ -76,9 +76,11 @@ def box_to_3d(box, depth, K, T, max_depth: float = 8.0):
 
 def recall(target: str, kfs: list[dict], detector, vlm, rooms_first=(), stride: int = 2,
            max_checks: int = 25, enough: int = 2, merge_m: float = 0.5, min_score: float = 0.15,
-           log=print) -> list[dict]:
+           known=(), known_m: float = 0.6, log=print) -> list[dict]:
     """Search the photo memory for `target`. detector: findit_core.perception.pipeline._Detector (YOLO-World);
-    vlm: findit_core.reasoning.vlm.VLM. Stops after `enough` confirmed objects or `max_checks` VLM checks."""
+    vlm: findit_core.reasoning.vlm.VLM. Stops after `enough` confirmed objects or `max_checks` VLM checks.
+    known: objects already in the map; a hit on top of one of another class is that object (a plant's
+    pot is not a vase: first live test)."""
     from PIL import Image
     prompts = [target] + [w for w in LOOKALIKES if w != target]
     photos = order_by_rooms(kfs, rooms_first)[::stride]
@@ -104,6 +106,11 @@ def recall(target: str, kfs: list[dict], detector, vlm, rooms_first=(), stride: 
             if p is None:
                 continue
             c, half = p
+            clash = next((o for o in known if o.get("kind", "object") == "object" and o["label"] != target
+                          and np.linalg.norm(np.asarray(o["centroid"][:2]) - c[:2]) < known_m), None)
+            if clash is not None:
+                log(f"  memory: {target}? in {os.path.basename(k['base'])} is mapped #{clash['id']} {clash['label']}: skipped")
+                continue
             for h in hits:
                 if np.linalg.norm(h["c"][:2] - c[:2]) < merge_m:
                     h["cs"].append(c), h["halves"].append(half), h["photos"].append(os.path.basename(k["base"]))

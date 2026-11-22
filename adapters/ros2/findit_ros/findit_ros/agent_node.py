@@ -376,7 +376,8 @@ class Agent(Node):
         rooms = {r["id"]: r for r in self.graph["rooms"]}
         self._status("remembering", target=goal["target"], photos=len(self.memory))
         return recall(goal["target"], self.memory, self.detector, self.vlm,
-                      rooms_first=[rooms[i] for i in goal["room_ids"] if i in rooms], log=self.get_logger().info)
+                      rooms_first=[rooms[i] for i in goal["room_ids"] if i in rooms], known=self.graph["objects"],
+                      log=self.get_logger().info)
 
     def _search(self, goal):
         target = goal["target"]

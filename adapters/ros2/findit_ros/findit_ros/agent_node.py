@@ -37,7 +37,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
@@ -79,8 +79,12 @@ class Agent(Node):
             self.create_subscription(OccupancyGrid, map_topic, lambda m: setattr(self, "grid_msg", m), qos,
                                      callback_group=cb)
         self.create_subscription(String, "/findit/objects", self._on_objects, 2, callback_group=cb)
-        for name, topic in (("front", "/front_stereo_camera/left/image_raw"), ("mast", "/mast_camera/image_raw")):
+        self.infos = {}
+        for name, topic, info in (("front", "/front_stereo_camera/left/image_raw", "/front_stereo_camera/left/camera_info"),
+                                  ("mast", "/mast_camera/image_raw", "/mast_camera/camera_info")):
             self.create_subscription(Image, topic, lambda m, n=name: self.images.__setitem__(n, m), 2,
+                                     callback_group=cb)
+            self.create_subscription(CameraInfo, info, lambda m, n=name: self.infos.__setitem__(n, m), 2,
                                      callback_group=cb)
         self.create_subscription(String, "/findit/query", self._on_query, 5, callback_group=cb)
         self.status_pub = self.create_publisher(String, "/findit/agent/status", LATCHED)
@@ -153,22 +157,61 @@ class Agent(Node):
             time.sleep(0.1)
         return res.result().status == GoalStatus.STATUS_SUCCEEDED
 
-    def _photos(self):
+    def _photos(self, obj=None):
+        """Whole image of each camera, plus (if the target object's 3D box is known and in view) a close-up
+        crop around it: a mug on a counter is a few pixels in the whole image."""
         from PIL import Image as PILImage
         out = []
         for name in ("front", "mast"):
             m = self.images.get(name)
-            if m is not None:
-                out.append(PILImage.fromarray(image_to_rgb(m)).resize((640, 400)))
+            if m is None:
+                continue
+            rgb = image_to_rgb(m)
+            if obj is not None:
+                crop = self._crop(name, m, rgb, obj)
+                if crop is not None:
+                    out.append((f"{name} close-up", PILImage.fromarray(crop).resize((448, 448))))
+            out.append((name, PILImage.fromarray(rgb).resize((640, 400))))
         return out
 
-    def _sees(self, target) -> bool:
+    def _crop(self, name, msg, rgb, obj, pad=0.6, min_px=120):
+        info = self.infos.get(name)
+        if info is None or "bbox_min" not in obj:
+            return None
+        try:
+            t = self.tf_buffer.lookup_transform(msg.header.frame_id, self.frame, Time())
+        except Exception:  # noqa: BLE001
+            return None
+        q, tr = t.transform.rotation, t.transform.translation
+        x, y, z, w = q.x, q.y, q.z, q.w
+        R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                      [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        lo, hi = np.asarray(obj["bbox_min"], float), np.asarray(obj["bbox_max"], float)
+        corners = np.array([[a, b, c] for a in (lo[0], hi[0]) for b in (lo[1], hi[1]) for c in (lo[2], hi[2])])
+        pc = corners @ R.T + np.array([tr.x, tr.y, tr.z])
+        if (pc[:, 2] <= 0.2).any():
+            return None
+        K = np.array(info.k).reshape(3, 3)
+        sx, sy = rgb.shape[1] / info.width, rgb.shape[0] / info.height       # camera_info may be full size
+        u = (K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2]) * sx
+        v = (K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]) * sy
+        cx, cy = (u.min() + u.max()) / 2, (v.min() + v.max()) / 2
+        half = max((u.max() - u.min()), (v.max() - v.min()), min_px) * (1 + pad) / 2
+        h, w_ = rgb.shape[:2]
+        x0, x1 = int(max(cx - half, 0)), int(min(cx + half, w_))
+        y0, y1 = int(max(cy - half, 0)), int(min(cy + half, h))
+        if x1 - x0 < 40 or y1 - y0 < 40:
+            return None                                       # not in this camera's view
+        return rgb[y0:y1, x0:x1]
+
+    def _sees(self, target, obj=None) -> bool:
         if not self.verify or self.vlm is None:
             return True
         time.sleep(1.0)                                    # let the cameras settle after stopping
-        for img in self._photos():
+        for name, img in self._photos(obj):
             ans = self.vlm.ask([img], VERIFY.format(target=target), max_new_tokens=5).strip().lower()
-            self.get_logger().info(f"  VLM: is there a {target}? -> {ans}")
+            self.get_logger().info(f"  VLM ({name}): is there a {target}? -> {ans}")
             if ans.startswith("yes"):
                 return True
         return False
@@ -235,7 +278,7 @@ class Agent(Node):
                 self._status("driving", to=f"#{oid} {o['label']} in room {o.get('room')}",
                              stand=[round(v, 2) for v in pose])
                 if self._go(*pose):
-                    if self._sees(target):
+                    if self._sees(target, o):
                         return True, f"#{oid} {o['label']} in room {o.get('room')}, confirmed by the VLM"
                     self.get_logger().info(f"#{oid}: the VLM doesn't see a {target}, next candidate")
                     break

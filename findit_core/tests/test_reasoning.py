@@ -91,3 +91,14 @@ def test_llm_fixes_from_the_first_live_test():
     # an object goal always carries rooms to search if the candidates fail on arrival
     g = resolve("find a couch", GRAPH, FakeLLM('{"type": "object", "object_ids": [5], "room_ids": [2]}'))
     assert g["search_rooms"][0] == 2
+
+
+def test_room_viewpoints_spread_over_the_room():
+    from findit_core.exploration.goals import room_viewpoints
+    g = np.full((200, 400), 0, np.int8)                 # 20 x 10 m room
+    g[:3, :], g[-3:, :], g[:, :3], g[:, -3:] = 100, 100, 100, 100
+    room = {"polygon": [[0, 0], [20, 0], [20, 10], [0, 10]], "centroid": [10, 5]}
+    pts = room_viewpoints(Grid(g, np.zeros(2), 0.05), room, max_points=4)
+    assert len(pts) == 4
+    xs = sorted(p[0] for p in pts)
+    assert xs[-1] - xs[0] > 8                           # spread along the room, not all in the middle

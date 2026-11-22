@@ -309,6 +309,8 @@ class PerceptionNode(Node):
         new = [w.strip().lower() for w in msg.data.split(",") if w.strip() and w.strip().lower() not in self.prompts]
         if new:
             self.prompts += new
+            for w in new:       # a searched-for word: one sighting is enough to report it (the agent checks it)
+                self.objects.label_gates[w] = (1, 0.2)
             self.get_logger().info(f"added prompts {new} ({len(self.prompts)} in total)")
 
     def save_objects(self):

@@ -85,3 +85,30 @@ def room_pose(g: Grid, room: dict, clear=None) -> tuple[float, float, float] | N
 
 def look_around(x: float, y: float, yaw0: float = 0.0, n: int = 4):
     return [(x, y, yaw0 + k * 2 * math.pi / n) for k in range(n)]
+
+
+def room_viewpoints(g: Grid, room: dict, clear=None, spacing: float = 4.0, clearance: float = 0.6,
+                    max_points: int = 4) -> list[tuple[float, float, float]]:
+    """Several standing spots spread over a room (farthest-point sampling over open cells), so a search
+    sees the whole room, not just its middle. The most open spot first."""
+    clear = clearance_map(g) if clear is None else clear
+    poly = np.asarray(room["polygon"], float)
+    rows, cols = g.to_cell(poly)
+    mask = np.zeros(g.grid.shape, np.uint8)
+    cv2.fillPoly(mask, [np.stack([cols, rows], axis=1).astype(np.int32)], 1)
+    rr, cc = np.nonzero((mask > 0) & (clear >= clearance))
+    if not len(rr):
+        p = room_pose(g, room, clear=clear)
+        return [p] if p else []
+    xy = g.to_world(rr, cc)
+    first = int(np.argmax(clear[rr, cc]))
+    chosen = [first]
+    d = np.hypot(*(xy - xy[first]).T)
+    while len(chosen) < max_points:
+        i = int(np.argmax(d))
+        if d[i] < spacing:
+            break
+        chosen.append(i)
+        d = np.minimum(d, np.hypot(*(xy - xy[i]).T))
+    cx, cy = room["centroid"]
+    return [(float(xy[i][0]), float(xy[i][1]), math.atan2(cy - xy[i][1], cx - xy[i][0])) for i in chosen]

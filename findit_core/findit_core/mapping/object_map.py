@@ -215,8 +215,10 @@ class ObjectMap:
     def stable_objects(self, include_structure: bool = True) -> list[MapObject]:
         out = []
         for o in self.objects.values():
+            # a gate replaces the default rule for its label: stricter for noisy labels ("cabinet"), looser
+            # for a word the robot was just asked to find (one sighting is enough to go and check it)
             views, score = self.label_gates.get(o.label, (self.min_views, self.min_score))
-            if o.n_views >= max(views, self.min_views) and o.best_score >= max(score, self.min_score) \
+            if o.n_views >= views and o.best_score >= score \
                     and (include_structure or o.kind == "object"):
                 out.append(o)
         return out

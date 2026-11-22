@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import time
 
@@ -42,7 +43,7 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from findit_core.exploration.goals import approach_poses, clearance_map, look_around, room_pose
+from findit_core.exploration.goals import approach_poses, clearance_map, look_around, room_pose, room_viewpoints
 from findit_core.reasoning import resolve
 from findit_core.reasoning.query import norm_class
 
@@ -64,6 +65,7 @@ class Agent(Node):
         self.verify = p("verify", True).value
         self.max_candidates = p("max_candidates", 3).value
         self.max_search_rooms = p("max_search_rooms", 4).value
+        self.views_per_room = p("views_per_room", 3).value
         self.nav_timeout = p("nav_timeout_s", 180.0).value
         graph_file = p("scene_graph_file", "").value
         cb = ReentrantCallbackGroup()
@@ -94,6 +96,8 @@ class Agent(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.busy = threading.Lock()
+        self.photo_dir = os.path.expanduser(p("photo_dir", "~/find-it-bot/data/agent").value)
+        self.n_photo = 0
 
         self.vlm = None
         if self.use_llm or self.verify:
@@ -157,9 +161,9 @@ class Agent(Node):
             time.sleep(0.1)
         return res.result().status == GoalStatus.STATUS_SUCCEEDED
 
-    def _photos(self, obj=None):
-        """Whole image of each camera, plus (if the target object's 3D box is known and in view) a close-up
-        crop around it: a mug on a counter is a few pixels in the whole image."""
+    def _photos(self, obj=None, tiles=False):
+        """Per camera: a close-up around the target's 3D box (if known and in view), the whole image, and
+        with tiles=True 2 x 2 overlapping tiles at full resolution (searching: small things far away)."""
         from PIL import Image as PILImage
         out = []
         for name in ("front", "mast"):
@@ -172,6 +176,11 @@ class Agent(Node):
                 if crop is not None:
                     out.append((f"{name} close-up", PILImage.fromarray(crop).resize((448, 448))))
             out.append((name, PILImage.fromarray(rgb).resize((640, 400))))
+            if tiles:
+                h, w = rgb.shape[:2]
+                th, tw = int(h * 0.6), int(w * 0.6)
+                for i, (y, x) in enumerate([(0, 0), (0, w - tw), (h - th, 0), (h - th, w - tw)]):
+                    out.append((f"{name} tile {i + 1}", PILImage.fromarray(rgb[y:y + th, x:x + tw]).resize((640, 400))))
         return out
 
     def _crop(self, name, msg, rgb, obj, pad=0.6, min_px=120):
@@ -205,13 +214,16 @@ class Agent(Node):
             return None                                       # not in this camera's view
         return rgb[y0:y1, x0:x1]
 
-    def _sees(self, target, obj=None) -> bool:
+    def _sees(self, target, obj=None, tiles=False) -> bool:
         if not self.verify or self.vlm is None:
             return True
         time.sleep(1.0)                                    # let the cameras settle after stopping
-        for name, img in self._photos(obj):
+        os.makedirs(self.photo_dir, exist_ok=True)
+        self.n_photo += 1
+        for name, img in self._photos(obj, tiles):
             ans = self.vlm.ask([img], VERIFY.format(target=target), max_new_tokens=5).strip().lower()
-            self.get_logger().info(f"  VLM ({name}): is there a {target}? -> {ans}")
+            img.save(os.path.join(self.photo_dir, f"{self.n_photo:03d}_{name.replace(' ', '_')}_{ans.strip('.')}.jpg"))
+            self.get_logger().info(f"  VLM ({name}): is there a {target}? -> {ans}  [{self.n_photo:03d}]")
             if ans.startswith("yes"):
                 return True
         return False
@@ -273,7 +285,7 @@ class Agent(Node):
             if not poses:
                 self.get_logger().info(f"#{oid} {o['label']}: no free spot near it")
                 continue
-            for pose in poses[:2]:
+            for pose in poses[:3]:
                 self._markers(o["centroid"], pose)
                 self._status("driving", to=f"#{oid} {o['label']} in room {o.get('room')}",
                              stand=[round(v, 2) for v in pose])
@@ -317,23 +329,25 @@ class Agent(Node):
             if found:                       # perception has mapped one since the word was added: go to it
                 self._status("mapped", target=target, at=np.round(found["centroid"][:2], 1).tolist())
                 return self._object({**goal, "object_ids": [found["id"]]}, extra=[found])
-            pose = room_pose(g, r, clear=clear)
-            if pose is None:
-                continue
-            self._markers(None, pose)
-            self._status("searching", room=f"{rid} {r['name']}", target=target)
-            if not self._go(*pose):
-                continue
-            visited += 1
-            for view in look_around(*pose, n=4):
-                if view != pose and not self._go(*view):
+            points = room_viewpoints(g, r, clear=clear, max_points=self.views_per_room)
+            self._status("searching", room=f"{rid} {r['name']}", target=target, viewpoints=len(points))
+            reached = False
+            for pose in points:
+                self._markers(None, pose)
+                if not self._go(*pose):
                     continue
-                if self._sees(target):
-                    return True, f"{target} seen in room {rid} {r['name']} (heading {math.degrees(view[2]):.0f} deg)"
-                found = self._new_object(target)
-                if found:
-                    self._status("mapped", target=target, at=np.round(found["centroid"][:2], 1).tolist())
-                    return self._object({**goal, "object_ids": [found["id"]]}, extra=[found])
+                reached = True
+                for view in look_around(*pose, n=4):
+                    if view != pose and not self._go(*view):
+                        continue
+                    if self._sees(target, tiles=True):
+                        return True, (f"{target} seen in room {rid} {r['name']} from ({pose[0]:.1f}, {pose[1]:.1f}), "
+                                      f"heading {math.degrees(view[2]):.0f} deg")
+                    found = self._new_object(target)
+                    if found:
+                        self._status("mapped", target=target, at=np.round(found["centroid"][:2], 1).tolist())
+                        return self._object({**goal, "object_ids": [found["id"]]}, extra=[found])
+            visited += reached
             if visited >= self.max_search_rooms:
                 break
         return False, f"no {target} in {visited} rooms searched"

@@ -72,9 +72,12 @@ class Agent(Node):
         self.grid_msg = None
         self.live_objects = []
         self.images = {}
-        self.create_subscription(String, "/findit/scene_graph", self._on_graph, LATCHED, callback_group=cb)
-        self.create_subscription(OccupancyGrid, p("map_topic", "/rtabmap/map").value,
-                                 lambda m: setattr(self, "grid_msg", m), 1, callback_group=cb)
+        if self.graph is None:          # no file: follow the live scene graph node
+            self.create_subscription(String, "/findit/scene_graph", self._on_graph, LATCHED, callback_group=cb)
+        map_topic = p("map_topic", "/rtabmap/map").value
+        for qos in (1, LATCHED):        # a regularly published or a latched map
+            self.create_subscription(OccupancyGrid, map_topic, lambda m: setattr(self, "grid_msg", m), qos,
+                                     callback_group=cb)
         self.create_subscription(String, "/findit/objects", self._on_objects, 2, callback_group=cb)
         for name, topic in (("front", "/front_stereo_camera/left/image_raw"), ("mast", "/mast_camera/image_raw")):
             self.create_subscription(Image, topic, lambda m, n=name: self.images.__setitem__(n, m), 2,

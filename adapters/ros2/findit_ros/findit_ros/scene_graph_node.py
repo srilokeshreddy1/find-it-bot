@@ -84,8 +84,23 @@ class SceneGraphNode(Node):
         self.grid = None
         self.objects = None
         self.robot_xy = []
-        self.create_subscription(OccupancyGrid, p("map_topic", "/rtabmap/map").value, self._on_grid, 1)
+        map_topic = p("map_topic", "/rtabmap/map").value
+        # both QoS flavours: a latched map (sent once) and a regularly published one
+        self.create_subscription(OccupancyGrid, map_topic, self._on_grid, 1)
+        self.create_subscription(OccupancyGrid, map_topic, self._on_grid, LATCHED)
         self.create_subscription(String, "/findit/objects", self._on_objects, 2)
+        objects_file = os.path.expanduser(p("objects_file", "").value)
+        if objects_file:                                   # e.g. data/objects/objects.json after perception stopped
+            self.objects = json.load(open(objects_file))
+            self.get_logger().info(f"objects from {objects_file}: {len(self.objects['objects'])}")
+        keyframes = os.path.expanduser(p("keyframes", "").value)
+        if keyframes:                                      # the robot's path so far (rooms entered)
+            import glob
+            for f in sorted(glob.glob(os.path.join(keyframes, "kf_[0-9][0-9][0-9][0-9].json"))):
+                pose = json.load(open(f)).get("pose")
+                if pose:
+                    self.robot_xy.append(tuple(pose[:2]))
+            self.get_logger().info(f"{len(self.robot_xy)} robot poses from {keyframes}")
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.create_timer(1.0, self._track_robot)
@@ -107,7 +122,7 @@ class SceneGraphNode(Node):
         if not self.robot_xy or math.dist(xy, self.robot_xy[-1]) > 0.2:
             self.robot_xy.append(xy)
 
-    def build(self):
+    def build(self, publish=True):
         if self.grid is None or self.objects is None:
             self.get_logger().info("waiting for /rtabmap/map and /findit/objects", throttle_duration_sec=30.0)
             return None
@@ -115,8 +130,11 @@ class SceneGraphNode(Node):
         g = grid_from_msg(self.grid)
         self.graph, self._seg = build_scene_graph(g, self.objects, robot_xy=self.robot_xy or None)
         self._grid = g
-        self._publish()
-        self.get_logger().info(f"scene graph in {time.perf_counter() - t:.1f} s: {self._summary()}")
+        if publish:
+            self._publish()
+            self.get_logger().info(f"scene graph in {time.perf_counter() - t:.1f} s: {self._summary()}")
+        else:
+            print(f"scene graph in {time.perf_counter() - t:.1f} s: {self._summary()}")
         return self.graph
 
     def _summary(self):
@@ -144,8 +162,8 @@ class SceneGraphNode(Node):
         try:
             draw(self.graph, self._seg, self._grid, os.path.join(self.out_dir, "scene_graph.png"))
         except Exception as e:  # noqa: BLE001  (the picture is a convenience)
-            self.get_logger().warn(f"no scene_graph.png: {e}")
-        self.get_logger().info(f"saved {path} (+ grid.npz, scene_graph.png)")
+            print(f"no scene_graph.png: {e}")
+        print(f"saved {path} (+ grid.npz, scene_graph.png)")
 
 
 def main():
@@ -156,8 +174,12 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        if node.graph is not None and hasattr(node, "grid"):
-            node.build()
+        # after Ctrl+C the ROS context is gone: build once more without publishing, then save
+        if hasattr(node, "grid") and node.grid is not None and node.objects is not None:
+            try:
+                node.build(publish=False)
+            except Exception as e:  # noqa: BLE001
+                print(f"final build failed ({e}); saving the last one")
             node.save()
         node.destroy_node()
         if rclpy.ok():

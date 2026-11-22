@@ -74,8 +74,8 @@ def box_to_3d(box, depth, K, T, max_depth: float = 8.0):
     return c, np.array([half, half, (y1 - y0) / fy * d / 2])
 
 
-def recall(target: str, kfs: list[dict], detector, vlm, rooms_first=(), stride: int = 2,
-           max_checks: int = 25, enough: int = 2, merge_m: float = 0.5, min_score: float = 0.15,
+def recall(target: str, kfs: list[dict], detector, vlm, rooms_first=(), stride: int = 1,
+           max_checks: int = 40, enough: int = 2, merge_m: float = 0.5, min_score: float = 0.10,
            known=(), known_m: float = 0.6, log=print) -> list[dict]:
     """Search the photo memory for `target`. detector: findit_core.perception.pipeline._Detector (YOLO-World);
     vlm: findit_core.reasoning.vlm.VLM. Stops after `enough` confirmed objects or `max_checks` VLM checks.

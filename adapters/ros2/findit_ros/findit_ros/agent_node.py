@@ -57,8 +57,11 @@ VERIFY = ('Is there a {target} in this photo? Look carefully, it may be small or
           'Answer with one word: yes or no.')
 # a "yes" is asked again, strictly: the 3B model calls a metal trash can a "cup" (first live test)
 CONFIRM = ('Look at this photo closely. Is there really a {target} in it? Answer no if it is something else '
-           'that looks similar, for example a trash can, bin, vase, bottle, lamp or a pot. '
+           'that looks similar, for example a trash can, bin, vase, bottle, lamp, or a pot or planter with a plant. '
            'Answer with one word: yes or no.')
+# close-ups are cut around where the target should be: ask about the middle, not the background
+CENTER = ('Is the object in the middle of this photo a {target}? A pot or planter with a plant, a trash can or a '
+          'lamp is not a {target}. Answer with one word: yes or no.')
 
 
 class Agent(Node):
@@ -237,7 +240,8 @@ class Agent(Node):
         os.makedirs(self.photo_dir, exist_ok=True)
         self.n_photo += 1
         for name, img in self._photos(obj, tiles):
-            ans = self.vlm.ask([img], VERIFY.format(target=target), max_new_tokens=5).strip().lower().strip(".")
+            q = CENTER if "close-up" in name else VERIFY
+            ans = self.vlm.ask([img], q.format(target=target), max_new_tokens=5).strip().lower().strip(".")
             if ans.startswith("yes"):
                 ans2 = self.vlm.ask([img], CONFIRM.format(target=target), max_new_tokens=5).strip().lower().strip(".")
                 ans = "yes" if ans2.startswith("yes") else "yes-then-no"

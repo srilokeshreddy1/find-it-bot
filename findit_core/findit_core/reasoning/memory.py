@@ -22,10 +22,11 @@ import time
 
 import numpy as np
 
-LOOKALIKES = ["trash can", "potted plant", "plant pot", "flower pot", "lamp", "bottle", "cup", "chair"]
+LOOKALIKES = ["trash can", "potted plant", "plant pot", "flower pot", "planter", "lamp", "bottle", "cup", "chair"]
 ASK = 'Is this a {target}? Answer with one word: yes or no.'
-STRICT = ('Look closely. Is this really a {target}, not something similar such as a trash can, bin, lamp, '
-          'bottle, pot or a decoration? Answer with one word: yes or no.')
+STRICT = ('Look closely at the object in the middle of this photo. Is it really a {target}? A pot or planter '
+          'with a plant in it, a trash can, bin, lamp, bottle or decoration is not a {target}. '
+          'Answer with one word: yes or no.')
 
 
 def load_keyframes(folder: str) -> list[dict]:
@@ -71,13 +72,19 @@ def box_to_3d(box, depth, K, T, max_depth: float = 8.0, min_z: float = 0.05, max
         return None
     fx, fy, px, py = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
     pc = np.stack([(uu[ok] - px) / fx * d[ok], (vv[ok] - py) / fy * d[ok], d[ok]], axis=1)
-    pw = pc @ T[:3, :3].T + T[:3, 3]
-    pw = pw[(pw[:, 2] > min_z) & (pw[:, 2] < max_z)]
-    if len(pw) < 5:
-        return None                                       # only floor (or ceiling) inside the box
-    # the object, not the wall behind it: the nearest third of the remaining points
-    dist = np.linalg.norm(pw - T[:3, 3], axis=1)
-    near = pw[dist <= np.percentile(dist, 35)]
+    # the object is what the middle of the box shows: the depth seen through the box's centre, and the
+    # points at about that depth (a counter in the foreground or the wall behind are other depths)
+    cu, cv = (x0 + x1) / 2, (y0 + y1) / 2
+    mid = (np.abs(uu[ok] - cu) <= 0.2 * (x1 - x0) + 2) & (np.abs(vv[ok] - cv) <= 0.2 * (y1 - y0) + 2)
+    pc_all = pc
+    world = pc_all @ T[:3, :3].T + T[:3, 3]
+    keep = (world[:, 2] > min_z) & (world[:, 2] < max_z)
+    if (mid & keep).sum() < 3:
+        return None
+    d_mid = np.median(pc_all[mid & keep, 2])
+    near = world[keep & (np.abs(pc_all[:, 2] - d_mid) < max(0.3, 0.1 * d_mid))]
+    if len(near) < 5:
+        return None
     c = np.median(near, axis=0)
     half = np.clip((np.percentile(near, 90, axis=0) - np.percentile(near, 10, axis=0)) / 2, 0.05, 0.6)
     return c, half

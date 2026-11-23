@@ -90,7 +90,9 @@ class NavigationEnvCfg(DirectRLEnvCfg):
     # task
     arena_half = 6.0               # m
     robot_radius = 0.4             # m (Nova Carter footprint, same as Nav2)
-    num_obstacles = 8
+    num_obstacles = 10
+    p_door = 0.6                   # Day 7: a wall with one doorway (0.9-1.6 m) in 60 % of episodes
+    door_width = (0.9, 1.6)        # m; Nova Carter is 0.52 m wide, 0.73 m long
     goal_dist = (2.0, 8.0)         # m
     goal_tolerance = 0.35          # m
     ray_max = 5.0                  # m

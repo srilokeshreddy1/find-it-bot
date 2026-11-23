@@ -65,6 +65,8 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="true"),
         DeclareLaunchArgument("explore", default_value="true"),
+        DeclareLaunchArgument("controller", default_value="nav2",
+                              description="local controller: nav2 | teacher | student (Day 7 learned policy)"),
         DeclareLaunchArgument("localization", default_value="false",
                               description="true: reuse the saved RTAB-Map database instead of mapping from scratch"),
         DeclareLaunchArgument("custom_bt", default_value="true",
@@ -77,6 +79,7 @@ def generate_launch_description():
         _include("mapping.launch.py", use_sim_time=use_sim_time, localization=LaunchConfiguration("localization")),
         # give RTAB-Map a few seconds to publish the first map and map->odom TF
         TimerAction(period=5.0, actions=[_include("nav2.launch.py", use_sim_time=use_sim_time,
-                                                  custom_bt=LaunchConfiguration("custom_bt"))]),
+                                                  custom_bt=LaunchConfiguration("custom_bt"),
+                                                  controller=LaunchConfiguration("controller"))]),
         OpaqueFunction(function=_late_nodes),
     ])

@@ -35,6 +35,8 @@ class NavigationEnv(DirectRLEnv):
             num_rays=cfg.num_rays,
             ray_max=cfg.ray_max,
             dt=cfg.sim.dt * cfg.decimation,
+            p_door=cfg.p_door,
+            door_width=cfg.door_width,
         )
         super().__init__(cfg, render_mode, **kwargs)
         n, k, dev = self.num_envs, self.p.num_obstacles, self.device
@@ -46,6 +48,7 @@ class NavigationEnv(DirectRLEnv):
         self.goal = torch.zeros(n, 2, device=dev)
         self.obs_xy = torch.full((n, k, 2), nc.FAR, device=dev)
         self.obs_r = torch.zeros(n, k, device=dev)
+        self.walls = torch.full((n, 2, 4), nc.FAR, device=dev)     # a wall with a doorway (or none)
         self.lag = torch.zeros(n, device=dev)
 
         self.actions = torch.zeros(n, 2, device=dev)
@@ -56,6 +59,7 @@ class NavigationEnv(DirectRLEnv):
         self.clear = torch.ones(n, device=dev)
         self.success = torch.zeros(n, dtype=torch.bool, device=dev)
         self.collided = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.has_door = torch.zeros(n, dtype=torch.bool, device=dev)
 
     # ------------------------------------------------------------------ actions
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
@@ -71,8 +75,8 @@ class NavigationEnv(DirectRLEnv):
     # ------------------------------------------------------------- termination
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         self.dist = (self.goal - self.pos).norm(dim=-1)
-        self.clear = nc.clearance(self.pos, self.obs_xy, self.obs_r, self.p)
-        self.rays = nc.raycast(self.pos, self.yaw, self.obs_xy, self.obs_r, self.p)
+        self.clear = nc.body_clearance(self.pos, self.yaw, self.obs_xy, self.obs_r, self.p, self.walls)
+        self.rays = nc.raycast(self.pos, self.yaw, self.obs_xy, self.obs_r, self.p, self.walls)
         self.success = self.dist < self.p.goal_tolerance
         self.collided = self.clear < 0.0
         time_out = self.episode_length_buf >= self.max_episode_length
@@ -116,6 +120,8 @@ class NavigationEnv(DirectRLEnv):
                 "Episode/success_rate": self.success[env_ids].float().mean().item(),
                 "Episode/collision_rate": self.collided[env_ids].float().mean().item(),
                 "Episode/final_goal_distance": self.dist[env_ids].mean().item(),
+                "Episode/door_success_rate": (self.success[env_ids] & self.has_door[env_ids]).float().sum().item()
+                / max(self.has_door[env_ids].sum().item(), 1),
             }
 
         ep = nc.sample_episodes(len(env_ids), self.p, device=self.device)
@@ -124,6 +130,8 @@ class NavigationEnv(DirectRLEnv):
         self.goal[env_ids] = ep["goal"]
         self.obs_xy[env_ids] = ep["obs_xy"]
         self.obs_r[env_ids] = ep["obs_r"]
+        self.walls[env_ids] = ep["walls"]
+        self.has_door[env_ids] = ep["walls"][:, 0, 0] < nc.FAR / 2
         self.v[env_ids] = 0.0
         self.w[env_ids] = 0.0
         lo, hi = self.cfg.lag_range
@@ -133,8 +141,9 @@ class NavigationEnv(DirectRLEnv):
 
         self.dist[env_ids] = (self.goal[env_ids] - self.pos[env_ids]).norm(dim=-1)
         self.prev_dist[env_ids] = self.dist[env_ids]
-        self.clear[env_ids] = nc.clearance(self.pos[env_ids], self.obs_xy[env_ids], self.obs_r[env_ids], self.p)
+        self.clear[env_ids] = nc.body_clearance(self.pos[env_ids], self.yaw[env_ids], self.obs_xy[env_ids],
+                                                self.obs_r[env_ids], self.p, self.walls[env_ids])
         self.rays[env_ids] = nc.raycast(self.pos[env_ids], self.yaw[env_ids],
-                                        self.obs_xy[env_ids], self.obs_r[env_ids], self.p)
+                                        self.obs_xy[env_ids], self.obs_r[env_ids], self.p, self.walls[env_ids])
         self.success[env_ids] = False
         self.collided[env_ids] = False

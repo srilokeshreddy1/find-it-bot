@@ -11,7 +11,7 @@ from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPp
 @configclass
 class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 32
-    max_iterations = 1500
+    max_iterations = 3000      # Day 7: harder task (doorways, body footprint)
     save_interval = 100
     experiment_name = "nova_carter_nav_teacher"
     obs_groups = {"actor": ["policy"], "critic": ["policy"]}

@@ -92,8 +92,9 @@ class NavBenchmark(Node):
         self.frame, self.base = p("global_frame", "map").value, p("robot_frame", "base_link").value
         cb = ReentrantCallbackGroup()
         self.grid_msg = None
+        map_topic = p("map_topic", "/rtabmap/map").value
         for qos in (1, LATCHED):
-            self.create_subscription(OccupancyGrid, p("map_topic", "/rtabmap/map").value,
+            self.create_subscription(OccupancyGrid, map_topic,
                                      lambda m: setattr(self, "grid_msg", m), qos, callback_group=cb)
         self.create_subscription(Odometry, "/chassis/odom", self._on_odom, 10, callback_group=cb)
         self.create_subscription(PointCloud2, "/front_3d_lidar/lidar_points", self._on_lidar, 2, callback_group=cb)

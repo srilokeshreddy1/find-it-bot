@@ -8,8 +8,9 @@ swapped: with `controller:=teacher|student` the launch file remaps Nav2's contro
   teacher  32 ranges over 360 deg from the 3D LiDAR (points 0.05-0.8 m above the floor, in base_link)
   student  2 x 64 depth columns of the front camera (90 deg), like the student was trained on
   policy   TorchScript (exported/teacher.pt or student.pt) -> action in [-1, 1]^2 -> (v, w) as in training
-  gate     publishes only while Nav2's controller is active (a /cmd_vel_nav2 message in the last 0.3 s);
-           Nav2's own zero command when the goal is reached passes through
+  gate     publishes only while Nav2's controller is active (a /cmd_vel_nav2 message in the last 0.3 s)
+  handoff  within `handoff_m` of the path's end Nav2's command passes through (final approach + turning to
+           the goal heading; the policy was trained to reach a point, not to face a direction)
 
 Run inside .venv-perception (torch). Observations are built by nav_core (the training code), loaded
 from findit_policy by path so the ROS side can't drift from what the policy was trained on.
@@ -20,6 +21,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import sys
 import time
 
 import numpy as np
@@ -39,6 +41,7 @@ from .ros_image import depth_to_m
 def _load_nav_core(path):
     spec = importlib.util.spec_from_file_location("nav_core", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["nav_core"] = mod          # @dataclass needs the module registered, or it crashes on load
     spec.loader.exec_module(mod)
     return mod
 
@@ -65,6 +68,7 @@ class LearnedController(Node):
         model = os.path.expanduser(p("model", os.path.join(root, "exported", f"{self.mode}.pt")).value)
         self.policy = torch.jit.load(model, map_location="cpu").eval()
         self.lookahead = p("lookahead", 2.0).value
+        self.handoff = p("handoff_m", 0.8).value      # this close to the path's end: Nav2 does the final approach
         self.frame = p("global_frame", "map").value
         self.base = p("robot_frame", "base_link").value
         self.band = (p("min_height", 0.05).value, p("max_height", 0.8).value)
@@ -92,6 +96,7 @@ class LearnedController(Node):
         self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self.create_timer(self.P.dt, self._tick)
         self.n_ticks, self.t_report = 0, time.monotonic()
+        self.state, self.t_state = "start", 0.0
         self.get_logger().info(f"learned controller: {self.mode} policy {model}, lookahead {self.lookahead} m")
 
     # ------------------------------------------------------------------ inputs
@@ -153,38 +158,57 @@ class LearnedController(Node):
 
     # ------------------------------------------------------------------ control
     def _carrot(self, pose_xy):
-        """The point `lookahead` metres further along the path than the robot's closest point."""
+        """The point `lookahead` metres further along the path than the robot's closest point, and the
+        robot's straight-line distance to the path's end."""
         if self.path is None or not self.path.poses:
-            return None
+            return None, None
         pts = np.array([[q.pose.position.x, q.pose.position.y] for q in self.path.poses])
+        to_end = float(np.hypot(*(pts[-1] - pose_xy)))
         i = int(np.argmin(np.hypot(*(pts - pose_xy).T)))
         acc = 0.0
         for j in range(i, len(pts) - 1):
             acc += float(np.hypot(*(pts[j + 1] - pts[j])))
             if acc >= self.lookahead:
-                return pts[j + 1]
-        return pts[-1]
+                return pts[j + 1], to_end
+        return pts[-1], to_end
+
+    def _set_state(self, state):
+        """Log when the state changes (who is driving, and why the policy isn't)."""
+        now = time.monotonic()
+        if state != self.state or now - self.t_state > 10:
+            if state != self.state:
+                self.get_logger().info(f"state: {state}")
+            self.state, self.t_state = state, now
 
     def _tick(self):
         if time.monotonic() - self.nav2_cmd_t > 0.3:
-            return                                         # Nav2's controller isn't running: stay quiet
-        nav2_stop = abs(self.nav2_cmd.linear.x) < 1e-4 and abs(self.nav2_cmd.angular.z) < 1e-4
+            self._set_state("idle (Nav2's controller is not running)")
+            return                                         # stay quiet
         sensed = self.rays if self.mode == "teacher" else self.depth
         try:
             t = self.tf_buffer.lookup_transform(self.frame, self.base, Time())
         except Exception:  # noqa: BLE001
+            self._set_state("pass-through: no map->base_link TF")
+            self.cmd_pub.publish(self.nav2_cmd)
             return
         x, y = t.transform.translation.x, t.transform.translation.y
         q = t.transform.rotation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
-        goal = self._carrot(np.array([x, y]))
-        if nav2_stop or goal is None or sensed is None:
-            self.cmd_pub.publish(self.nav2_cmd)           # Nav2 says stop (goal reached), or no input yet
+        goal, to_end = self._carrot(np.array([x, y]))
+        why = ("no /plan yet" if goal is None else "no sensor data yet" if sensed is None
+               else "final approach (Nav2)" if to_end < self.handoff else None)
+        if why:
+            # Nav2's own controller: before inputs arrive, and for the last metre + turning to the goal's
+            # heading (the policy was trained to stop at a point, not to face a direction)
+            self._set_state(f"pass-through: {why}")
+            self.cmd_pub.publish(self.nav2_cmd)
+            self.last_action = torch.zeros(1, 2)
             return
+        self._set_state(f"policy ({self.mode})")
         nc = self.nc
         pos, yw = torch.tensor([[x, y]], dtype=torch.float32), torch.tensor([yaw], dtype=torch.float32)
         v, w = torch.tensor([self.v], dtype=torch.float32), torch.tensor([self.w], dtype=torch.float32)
-        g = torch.tensor([goal], dtype=torch.float32)
+        g = torch.tensor(np.asarray(goal)[None], dtype=torch.float32)
         if self.mode == "teacher":
             obs = nc.observe(pos, yw, v, w, g, self.last_action, self.rays, self.P)
         else:

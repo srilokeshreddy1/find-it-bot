@@ -43,6 +43,9 @@ def _nav2_nodes(context):
         remap = []
         if exe == "controller_server" and controller != "nav2":
             remap = [("cmd_vel", "/cmd_vel_nav2")]         # Nav2's controller still runs; its output is the gate
+            # RPP's own collision check simulates RPP's commands, not the policy's: off, or it aborts goals
+            # whenever the policy takes a different line around an obstacle
+            extra["FollowPath.use_collision_detection"] = False
         nodes.append(Node(package=pkg, executable=exe, name=exe, output="screen", parameters=[params, extra],
                           remappings=remap))
     if controller != "nav2":

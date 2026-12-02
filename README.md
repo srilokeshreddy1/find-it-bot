@@ -8,7 +8,7 @@ An open-vocabulary semantic navigation agent. The robot explores an unknown buil
 
 It runs in NVIDIA Isaac Sim on a Nova Carter robot in a two-level office scene (about 1,900 m² on the main floor), entirely on one laptop (RTX 5080 laptop GPU, 16 GB).
 
-![3D object map, top view](media/day4_objects_topdown.png)
+![The office the robot mapped on its own (RTAB-Map grid in RViz, green line = robot path)](media/day3_office_exploration_map_tuned.png)
 
 ## How it works
 
@@ -36,6 +36,22 @@ Exploration ──► RTAB-Map SLAM ──► Perception ──► 3D object map
    - `teacher`: a PPO policy trained in Isaac Lab, using 32 LiDAR rays
    - `student`: a policy distilled from the teacher with DAgger, using only the front depth camera
 
+## What it looks like
+
+**1. It explores and maps the building on its own.** Above: the occupancy grid of the office after autonomous exploration. The depth and camera views are in the left panel.
+
+**2. It sees objects by name, with no fixed class list.** Below, from an early test in the warehouse scene: the RGB camera, the depth image, and open-vocabulary detection with segmentation (22 objects in 537 ms).
+
+![RGB, depth and open-vocabulary detection + segmentation](media/day3_rgb_depth_perception.png)
+
+**3. It turns detections into a 3D map of objects.** Detections from several views are fused into labelled 3D objects: sofas, lamps, plants, bookshelves, monitors, a TV in the office lobby. Each label shows the object's id and, in brackets, the number of views that confirmed it.
+
+![3D object map of the office lobby in RViz](media/day4_objects_lobby.png)
+
+**4. It learns to drive.** PPO training in Isaac Lab with 4,096 robots in parallel. This is the first, easier version of the task (Day 2), learned within about 100 iterations. That's why Day 7 added the robot's real shape and walls with doorways.
+
+![Teacher policy training curves](media/teacher_training.png)
+
 ## Results so far
 
 | Stage | Result |
@@ -54,8 +70,6 @@ Exploration ──► RTAB-Map SLAM ──► Perception ──► 3D object map
 | Student (front depth only, DAgger) | 68 % | 37 % | 3.9 % |
 
 Nav2 baseline on a fixed 7-leg tour of the office: 7/7 legs reached, 86 s per leg on average. The learned controllers' runs on the same tour are in progress.
-
-![Teacher training curves](media/teacher_training.png)
 
 ## Repository layout
 

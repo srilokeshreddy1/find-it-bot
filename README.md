@@ -117,3 +117,11 @@ Ubuntu 24.04 · ROS 2 Jazzy · Isaac Sim 6.2 · Isaac Lab · Nav2 · RTAB-Map ·
 | 10 | Demo video and write-up | ⏳ |
 
 The current state of work is in [`docs/STATUS.md`](docs/STATUS.md).
+
+## How it was built
+
+Built with Claude (Anthropic) as an AI pair programmer. The design decisions, system integration, simulation runs, testing, evaluation and debugging are my own. The day-by-day docs record what was tried, what failed and why.
+
+## License
+
+BSD-3-Clause, see [`LICENSE`](LICENSE). Third-party models, datasets and simulator assets keep their own licences. HM3D scenes are not included and must be requested from Matterport.

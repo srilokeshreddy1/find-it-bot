@@ -1,9 +1,105 @@
 # Find-It Bot
 
-Open-vocabulary semantic navigation agent: explores an unknown building, builds a 3D semantic
-scene graph, and goes to objects or places named in natural language.
+An open-vocabulary semantic navigation agent. The robot explores an unknown building, builds a 3D scene graph of rooms and objects, and drives to whatever you ask for in plain language:
 
-Stack: Ubuntu 24.04 · ROS 2 Jazzy · Isaac Sim 6.x · Habitat (HM3D-OVON) · Nav2 · RTAB-Map ·
-Grounding DINO · SAM 2 · CLIP · local LLM
+- "find a sofa": **objects**
+- "the plant next to the sofa": **relations**
+- "where would people have a meeting?": **activities**
 
-🚧 Work in progress.
+It runs in NVIDIA Isaac Sim on a Nova Carter robot in a two-level office scene (about 1,900 m² on the main floor), entirely on one laptop (RTX 5080 laptop GPU, 16 GB).
+
+![3D object map, top view](media/day4_objects_topdown.png)
+
+## How it works
+
+```
+Isaac Sim (RGB-D, 3D LiDAR, odometry)
+        │  ROS 2 Jazzy
+        ▼
+Exploration ──► RTAB-Map SLAM ──► Perception ──► 3D object map ──► Scene graph ──► Reasoning ──► Goal
+(frontiers)     (2D grid, poses)  YOLO-World       voxels, multi-    rooms, doors,    LLM/VLM +     standing spot
+                                  Grounding DINO   view fusion       objects,         photo memory  with line of
+                                  SAM 2.1, CLIP                      relations                      sight
+                                                                                                       │
+                          Isaac Sim ◄── /cmd_vel ◄── Local controller ◄── Nav2 planner ◄───────────────┘
+                                                     Nav2 RPP  |  learned policy (PPO teacher / DAgger depth student)
+```
+
+1. **Exploration:** frontier-based exploration with Nav2 and RTAB-Map maps the building with no human input.
+2. **Perception:** two cameras (front, 0.35 m; mast, 1.3 m) run open-vocabulary detection (YOLO-World + Grounding DINO), segmentation (SAM 2.1) and CLIP embeddings on keyframes.
+3. **3D mapping:** detections are projected with depth, fused in voxels, and kept only after several consistent views.
+4. **Scene graph:** rooms are segmented from the occupancy grid, named by a local vision-language model (Qwen2.5-VL, 4-bit) voting over photos, and linked to objects with `on` / `near` / `in` relations.
+5. **Reasoning:** an LLM resolves the request against the graph into a fixed JSON schema, checked against the graph, with a rule-based fallback. Objects that weren't mapped are searched for in a photo memory of keyframes, then by visiting the likely rooms.
+6. **Getting there:** standing spots are chosen for reachability and camera line of sight. On arrival the VLM confirms the target on a close-up crop.
+7. **Local control:** one launch parameter, `controller:=nav2|teacher|student`, picks the local controller:
+   - `nav2`: Nav2's Regulated Pure Pursuit controller
+   - `teacher`: a PPO policy trained in Isaac Lab, using 32 LiDAR rays
+   - `student`: a policy distilled from the teacher with DAgger, using only the front depth camera
+
+## Results so far
+
+| Stage | Result |
+|---|---|
+| Autonomous mapping | ≈ 1,900 m² office mapped autonomously (96 goals, 62 min) |
+| 3D objects vs simulator ground truth | 78 % coverage, 0.60 precision |
+| Scene graph | 16 rooms, 14/16 named correctly by the VLM (16/16 after one correction by hand) |
+| Language queries in Isaac | "find a sofa" ✓ (51 s), "the plant next to the sofa" ✓ (153 s) |
+| GPU budget | Isaac 5.3 GB + perception 3.7 GB + VLM 2.4 GiB on one 16 GB GPU |
+
+**Learned navigation policy** (4,096 simulated episodes):
+
+| | Success | Success, wall with doorway | Collisions |
+|---|---|---|---|
+| Teacher (360° LiDAR, PPO) | 78 % | 56 % | 1.3 % |
+| Student (front depth only, DAgger) | 68 % | 37 % | 3.9 % |
+
+Nav2 baseline on a fixed 7-leg tour of the office: 7/7 legs reached, 86 s per leg on average. The learned controllers' runs on the same tour are in progress.
+
+![Teacher training curves](media/teacher_training.png)
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `findit_core/` | Simulator-independent pipeline in pure Python: perception, mapping, scene graph, reasoning, exploration, evaluation |
+| `adapters/ros2/findit_ros/` | ROS 2 nodes: explorer, perception, scene graph, agent, learned controller, benchmark |
+| `findit_bringup/` | Launch files, Nav2 / RTAB-Map configs, RViz layouts |
+| `findit_policy/` | Isaac Lab navigation task, PPO training, DAgger distillation, export (see `TRAINING.md`) |
+| `sim/scenes/` | Isaac Sim scenes (Office + Nova Carter) |
+| `tools/` | Isaac and RTAB-Map utilities: ground-truth export, map export, scene summary |
+| `docs/` | One write-up per day: setup, results, problems hit, how to run |
+
+## Running it
+
+Setup is in [`docs/01_setup.md`](docs/01_setup.md); each day's doc has its own run commands. The basic loop uses three terminals:
+
+```bash
+# T1: Isaac Sim: open sim/scenes/office_carter.usd and press Play
+# T2: Nav2 + RTAB-Map (reuse a saved map) with the chosen local controller
+ros2 launch findit_bringup exploration.launch.py explore:=false localization:=true controller:=nav2
+# T3: perception + agent, then ask:
+ros2 topic pub --once /findit/query std_msgs/String "data: 'the plant next to the sofa'"
+```
+
+## Stack
+
+Ubuntu 24.04 · ROS 2 Jazzy · Isaac Sim 6.2 · Isaac Lab · Nav2 · RTAB-Map · YOLO-World · Grounding DINO · SAM 2.1 · CLIP · Qwen2.5-VL · PyTorch · rsl_rl · OpenCV · Habitat + HM3D-OVON (in progress)
+
+## Status
+
+🚧 Work in progress, following a 10-day plan.
+
+| Day | Topic | Status |
+|---|---|---|
+| 1 | Isaac Sim + ROS 2 bring-up | ✅ |
+| 2 | Autonomous exploration | ✅ |
+| 3 | Open-vocabulary perception | ✅ |
+| 4 | 3D object mapping | ✅ |
+| 5 | Scene graph | ✅ |
+| 6 | Language reasoning and goal reaching | ✅ |
+| 7 | Learned policy as a switchable controller | 🔄 |
+| 8 | Habitat HM3D-OVON benchmark | ⏳ |
+| 9 | Query suite and ablations | ⏳ |
+| 10 | Demo video and write-up | ⏳ |
+
+The current state of work is in [`docs/STATUS.md`](docs/STATUS.md).
